@@ -221,10 +221,15 @@ class OrderManager:
     def _marketable_price(self, token: int, side: Side, tick_size: float,
                           fallback: float, aggression: int = 1) -> float:
         """Limit priced THROUGH the touch: buy above LTP, sell below, with
-        aggression scaling for square-off escalation."""
+        aggression scaling for square-off escalation. The offset is clamped to
+        ~10% of LTP and the result floored at one tick: a marketable limit
+        further through the touch adds nothing and risks a non-positive price
+        or a price-band rejection — which would make every escalated exit
+        bounce until the 15:25 hammer (REVIEW M3)."""
         ltp = self._ltp(token, fallback)
         offset = self.settings.entry_limit_offset_ticks * tick_size * aggression
-        return round_to_tick(ltp + offset * side.sign, tick_size)
+        offset = min(offset, max(ltp * 0.10, tick_size))
+        return max(round_to_tick(ltp + offset * side.sign, tick_size), tick_size)
 
     def _register(self, order_id: str, trade: Trade, role: str) -> None:
         self._order_index[order_id] = (trade.trade_id, role)

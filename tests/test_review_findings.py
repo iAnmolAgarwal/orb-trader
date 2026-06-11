@@ -397,6 +397,36 @@ class TestM2MissingAveragePrice:
 
 
 # ---------------------------------------------------------------------------
+# M3 — escalation aggression multiplied the limit offset without bound: a
+# cheap option's sell price went to zero/negative after a few attempts and
+# every re-placement was rejected — never flat until the 15:25 hammer.
+# ---------------------------------------------------------------------------
+
+class TestM3PriceClamp:
+    def test_escalated_sell_price_never_goes_nonpositive(self, env):
+        broker, _, _, om = env
+        broker.ltp[OPT_TOKEN] = 5.0                 # cheap option premium
+        for aggression in (1, 5, 50, 500):
+            px = om._marketable_price(OPT_TOKEN, Side.SELL, 0.05, 5.0,
+                                      aggression)
+            assert px >= 0.05, f"aggression {aggression} produced {px}"
+        # the clamp still prices THROUGH the touch (marketable)
+        assert om._marketable_price(OPT_TOKEN, Side.SELL, 0.05, 5.0, 50) < 5.0
+
+    def test_escalated_buy_price_stays_near_the_touch(self, env):
+        broker, _, _, om = env
+        broker.ltp[EQ_TOKEN] = 500.0
+        px = om._marketable_price(EQ_TOKEN, Side.BUY, 0.05, 500.0, 1000)
+        assert px <= 500.0 * 1.11                   # ~band-safe, not 500+250
+
+    def test_normal_aggression_prices_unchanged(self, env):
+        broker, _, _, om = env
+        broker.ltp[EQ_TOKEN] = 500.0
+        assert om._marketable_price(EQ_TOKEN, Side.SELL, 0.05, 500.0, 1) == 499.75
+        assert om._marketable_price(EQ_TOKEN, Side.SELL, 0.05, 500.0, 2) == 499.50
+
+
+# ---------------------------------------------------------------------------
 # M1 — process_square_off only iterated EXIT_PENDING trades: anything stuck
 # pre-exit (an SL cancel that raced or failed when square-off started) was
 # never retried and stayed open until the 15:25 emergency hammer.
