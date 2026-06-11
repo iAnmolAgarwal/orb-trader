@@ -162,6 +162,19 @@ class OrderManager:
         self._seq = 0
         self.squareoff_active = False
         self.squareoff_reason: str | None = None
+        # optional observer: cb(signal_token, side, exit_reason) fires when a
+        # trade leaves the live set (JOURNALED or ABORTED) — the strategy uses
+        # it for per-side daily limits and re-entry accounting
+        self.on_trade_closed = None
+
+    def _notify_closed(self, trade: Trade, reason: str) -> None:
+        if self.on_trade_closed is not None:
+            try:
+                self.on_trade_closed(trade.signal.signal_token,
+                                     trade.signal.side, reason)
+            except Exception:
+                logger.exception("trade-closed callback failed for %s",
+                                 trade.trade_id)
 
     # ------------------------------------------------------------------ utils
 
@@ -299,6 +312,7 @@ class OrderManager:
                     signal=trade.signal, qty=trade.qty_planned, lots=trade.lots,
                     est_margin=trade.est_margin, risk_amount=trade.risk_amount))
                 self._transition(trade, "ABORTED")
+                self._notify_closed(trade, "ABORTED")
             else:
                 self._persist()
 
@@ -458,6 +472,7 @@ class OrderManager:
                 signal=sig, qty=trade.qty_planned, lots=trade.lots,
                 est_margin=trade.est_margin, risk_amount=trade.risk_amount))
             self._transition(trade, "ABORTED")
+            self._notify_closed(trade, "ABORTED")
             return
         fallback = (sig.option_premium_est if sig.kind == "INDEX_OPTION"
                     else sig.entry_ref)
@@ -539,6 +554,7 @@ class OrderManager:
             tag=trade.trade_id,
         )
         self._transition(trade, "JOURNALED")
+        self._notify_closed(trade, trade.exit_reason or "")
 
     # ------------------------------------------------------------- clock path
 

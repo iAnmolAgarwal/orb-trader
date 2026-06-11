@@ -14,6 +14,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Callable
+
+from brokers.base import round_to_tick
+from config import entries_allowed, in_orb_window
 
 logger = logging.getLogger("orb.strategy")
 
@@ -105,6 +110,276 @@ class Signal:
     tick_size: float = 0.05
     option_premium_est: float = 0.0   # ATM option LTP at signal time
     underlying: str = ""
-"""
-(The Strategy state machine is appended below in the build's strategy step.)
-"""
+
+
+# ---------------------------------------------------------------------------
+# Per-instrument ORB state machine
+# ---------------------------------------------------------------------------
+# AWAITING_OPEN → BUILDING_RANGE (09:15–09:30) → ARMED (orb locked)
+#   → IN_POSITION → back to ARMED on close (per-side daily limits apply)
+#   → DONE_DAY when both sides are exhausted or the ORB sanity filter skips
+#     the instrument.
+#
+# Entries are evaluated ONLY on finalized 1-minute candle closes delivered by
+# DataHandler.on_candle_close — a forming candle can never reach this code,
+# which is the structural anti-lookahead guarantee the tests assert.
+
+
+class _SideLedger:
+    """Daily per-side accounting: one trade per side per instrument, plus an
+    optional single re-entry after a stop-out (ALLOW_REENTRY)."""
+
+    def __init__(self) -> None:
+        self.taken = 0
+        self.last_was_stop = False
+
+    def allowed(self, allow_reentry: bool) -> bool:
+        if self.taken == 0:
+            return True
+        return allow_reentry and self.taken == 1 and self.last_was_stop
+
+
+class TrackedInstrument:
+    def __init__(self, token: int, symbol: str, kind: str, rsi_length: int,
+                 underlying: str = "") -> None:
+        self.token = token
+        self.symbol = symbol
+        self.kind = kind                  # "EQUITY" | "INDEX_OPTION"
+        self.underlying = underlying      # index name when kind=INDEX_OPTION
+        self.state = "AWAITING_OPEN"
+        self.rsi = WilderRSI(rsi_length)
+        self.rsi_suppressed = False       # historical warmup unavailable
+        self._rsi_suppression_logged = False
+        self.orb_high: float | None = None
+        self.orb_low: float | None = None
+        self.in_position = False
+        self.sides = {"LONG": _SideLedger(), "SHORT": _SideLedger()}
+
+    def done_for_day(self) -> bool:
+        return self.state == "DONE_DAY"
+
+
+class Strategy:
+    """Exact rules, no discretion (spec §7):
+
+    LONG : close > orb_high AND close > session VWAP AND RSI14(5m) < 70
+    SHORT: close < orb_low  AND close < session VWAP AND RSI14(5m) > 30
+    plus: no open position in the instrument, per-side daily limits, entries
+    only on finalized 1m closes whose evaluation instant is inside
+    [09:30:00, 14:45:00).
+
+    Stops: opposite ORB boundary capped at MAX_SL_PCT (the cap IS the SL when
+    it binds). Target: entry ± TARGET_R x R. For index instruments all levels
+    live on the FUTURES chart; execution is the nearest-expiry ATM option.
+
+    RSI warmup (spec §7.3): seed_rsi() with the previous session's 5m closes
+    when historical data exists; otherwise mark_rsi_unavailable() SUPPRESSES
+    the RSI filter (logged loudly) until enough live 5m bars accumulate.
+    An RSI that is merely not-ready (no warmup, not marked) blocks entries —
+    being conservative is the default.
+    """
+
+    def __init__(self, settings, data_handler, instrument_store,
+                 signal_sink: Callable[[Signal, datetime], object | None],
+                 ltp_lookup: Callable[[int], float | None] | None = None,
+                 today: date | None = None) -> None:
+        self.settings = settings
+        self.dh = data_handler
+        self.store = instrument_store
+        self.sink = signal_sink
+        self.ltp_lookup = ltp_lookup or (lambda token: None)
+        self.today = today
+        self._tracked: dict[int, TrackedInstrument] = {}
+
+    # -- wiring ---------------------------------------------------------------
+
+    def track_equity(self, meta) -> TrackedInstrument:
+        t = TrackedInstrument(meta.token, meta.symbol, "EQUITY",
+                              self.settings.rsi_length)
+        self._tracked[meta.token] = t
+        return t
+
+    def track_index_future(self, underlying: str, fut_meta) -> TrackedInstrument:
+        """Signal instrument = current-month futures; execution = ATM option."""
+        t = TrackedInstrument(fut_meta.token, fut_meta.symbol, "INDEX_OPTION",
+                              self.settings.rsi_length, underlying=underlying)
+        self._tracked[fut_meta.token] = t
+        return t
+
+    def tracked_tokens(self) -> list[int]:
+        return list(self._tracked)
+
+    def seed_rsi(self, token: int, closes: list[float]) -> None:
+        t = self._tracked[token]
+        t.rsi.seed(closes)
+        logger.info("%s: RSI seeded from %d historical 5m closes (ready=%s)",
+                    t.symbol, len(closes), t.rsi.ready)
+
+    def mark_rsi_unavailable(self, token: int) -> None:
+        t = self._tracked[token]
+        t.rsi_suppressed = True
+        logger.warning("%s: NO historical candles for RSI warmup — the RSI "
+                       "filter is SUPPRESSED until ~%d live 5m bars accumulate",
+                       t.symbol, self.settings.rsi_length + 1)
+
+    # -- trade lifecycle feedback ----------------------------------------------
+
+    def on_trade_closed(self, signal_token: int, side: str, exit_reason: str) -> None:
+        t = self._tracked.get(signal_token)
+        if t is None:
+            return
+        t.in_position = False
+        ledger = t.sides.get(side)
+        if ledger is None:
+            return
+        if exit_reason == "ABORTED":
+            # the entry never filled: the attempt doesn't count against limits
+            ledger.taken = max(0, ledger.taken - 1)
+        else:
+            ledger.last_was_stop = exit_reason in ("SL_HIT", "CATASTROPHE")
+        self._refresh_done_state(t)
+
+    def _refresh_done_state(self, t: TrackedInstrument) -> None:
+        if t.state == "DONE_DAY" or t.in_position:
+            return
+        allow = self.settings.allow_reentry
+        if not t.sides["LONG"].allowed(allow) and not t.sides["SHORT"].allowed(allow):
+            t.state = "DONE_DAY"
+            logger.info("%s: both sides exhausted — done for the day", t.symbol)
+        elif t.orb_high is not None:
+            t.state = "ARMED"
+
+    # -- candle events -----------------------------------------------------------
+
+    def on_candle_close(self, token: int, candle, timeframe: str) -> None:
+        t = self._tracked.get(token)
+        if t is None:
+            return
+        if timeframe == "5m":
+            t.rsi.update(candle.close)
+            if t.rsi_suppressed and t.rsi.ready and not t._rsi_suppression_logged:
+                t._rsi_suppression_logged = True
+                logger.info("%s: RSI warmed up from live bars — filter active "
+                            "again", t.symbol)
+            return
+        if timeframe != "1m" or t.done_for_day():
+            return
+
+        if t.state in ("AWAITING_OPEN", "BUILDING_RANGE"):
+            if self.dh.orb_locked(token):
+                self._lock_range(t, candle)
+            elif in_orb_window(candle.start):
+                t.state = "BUILDING_RANGE"
+        if t.state == "ARMED" and not t.in_position:
+            self._evaluate_entry(t, candle)
+
+    def _lock_range(self, t: TrackedInstrument, candle) -> None:
+        orb = self.dh.get_opening_range(t.token)
+        if orb is None:
+            t.state = "DONE_DAY"
+            logger.warning("%s: no opening range available — skipping today",
+                           t.symbol)
+            return
+        ref = candle.close
+        pct = orb.range_pct(ref)
+        if pct < self.settings.orb_min_range_pct:
+            t.state = "DONE_DAY"
+            logger.info("%s: ORB range %.3f%% below minimum (%.3f%%) — noise, "
+                        "skipping", t.symbol, pct * 100,
+                        self.settings.orb_min_range_pct * 100)
+            return
+        if pct > self.settings.orb_max_range_pct:
+            t.state = "DONE_DAY"
+            logger.info("%s: ORB range %.3f%% above maximum (%.3f%%) — gap "
+                        "chaos, skipping", t.symbol, pct * 100,
+                        self.settings.orb_max_range_pct * 100)
+            return
+        t.orb_high, t.orb_low = orb.high, orb.low
+        t.state = "ARMED"
+        logger.info("%s: ORB locked %.2f / %.2f (%.2f%% of price)",
+                    t.symbol, orb.high, orb.low, pct * 100)
+
+    # -- entry evaluation ---------------------------------------------------------
+
+    def _evaluate_entry(self, t: TrackedInstrument, candle) -> None:
+        eval_time = candle.close_time
+        if not entries_allowed(eval_time):
+            return
+        close = candle.close
+        vwap = self.dh.get_vwap(t.token)
+        if vwap is None:
+            return  # no traded volume yet — VWAP filter cannot pass
+        rsi = t.rsi.value
+
+        side: str | None = None
+        if close > t.orb_high and close > vwap and self._rsi_ok(t, rsi, "LONG"):
+            side = "LONG"
+        elif close < t.orb_low and close < vwap and self._rsi_ok(t, rsi, "SHORT"):
+            side = "SHORT"
+        if side is None or not t.sides[side].allowed(self.settings.allow_reentry):
+            return
+
+        signal = self._build_signal(t, side, close)
+        if signal is None:
+            return
+        logger.info("SIGNAL %s %s @ %.2f (orb %.2f/%.2f vwap %.2f rsi %s)",
+                    side, t.symbol, close, t.orb_high, t.orb_low, vwap,
+                    f"{rsi:.1f}" if rsi is not None else "suppressed")
+        accepted = self.sink(signal, eval_time)
+        if accepted is not None:
+            t.in_position = True
+            t.state = "IN_POSITION"
+            t.sides[side].taken += 1
+
+    def _rsi_ok(self, t: TrackedInstrument, rsi: float | None, side: str) -> bool:
+        if rsi is None:
+            if t.rsi_suppressed:
+                return True   # documented degradation (spec §7.3)
+            return False      # not warmed up and not explicitly suppressed
+        if side == "LONG":
+            return rsi < self.settings.rsi_overbought
+        return rsi > self.settings.rsi_oversold
+
+    def _build_signal(self, t: TrackedInstrument, side: str,
+                      close: float) -> Signal | None:
+        d = 1 if side == "LONG" else -1
+        raw_sl = t.orb_low if side == "LONG" else t.orb_high
+        max_dist = self.settings.max_sl_pct * close
+        if abs(close - raw_sl) > max_dist:
+            raw_sl = close - d * max_dist   # the cap binds → the cap IS the SL
+        if t.kind == "EQUITY":
+            meta = self.store.by_token(t.token) if self.store else None
+            tick = meta.tick_size if meta else 0.05
+            sl = round_to_tick(raw_sl, tick)
+            r = abs(close - sl)
+            if r <= 0:
+                return None
+            target = round_to_tick(close + d * self.settings.target_r * r, tick)
+            return Signal(side=side, kind="EQUITY", signal_token=t.token,
+                          signal_symbol=t.symbol, entry_ref=close, stop_loss=sl,
+                          target=target, r_value=r,
+                          execution_symbol=t.symbol, execution_exchange="NSE",
+                          execution_token=t.token, lot_size=1, tick_size=tick)
+
+        # index: levels on futures; execution in the nearest-expiry ATM option
+        opt_type = "CE" if side == "LONG" else "PE"
+        try:
+            opt = self.store.atm_option(t.underlying, close, opt_type,
+                                        self.today or date.today())
+        except (KeyError, ValueError):
+            logger.warning("%s: no ATM %s resolvable near %.2f — skipping signal",
+                           t.symbol, opt_type, close, exc_info=True)
+            return None
+        premium = self.ltp_lookup(opt.token) or 0.0
+        sl = round_to_tick(raw_sl, 0.05)
+        r = abs(close - sl)
+        if r <= 0:
+            return None
+        target = round_to_tick(close + d * self.settings.target_r * r, 0.05)
+        return Signal(side=side, kind="INDEX_OPTION", signal_token=t.token,
+                      signal_symbol=t.symbol, entry_ref=close, stop_loss=sl,
+                      target=target, r_value=r,
+                      execution_symbol=opt.symbol, execution_exchange=opt.exchange,
+                      execution_token=opt.token, lot_size=opt.lot_size,
+                      tick_size=opt.tick_size, option_premium_est=premium,
+                      underlying=t.underlying)
