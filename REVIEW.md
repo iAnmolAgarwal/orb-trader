@@ -1,0 +1,320 @@
+# Adversarial Money-Path Review
+
+**Scope:** deep review of `order_manager.py` and `brokers/zerodha.py` before first live order.
+Read for context: `brokers/base.py`, `brokers/paper.py`, `risk_manager.py`, `main.py`,
+`config.py`, `data_handler.py`, `strategy.py`, the test suite, and the **vendored
+kiteconnect source** (`connect.py`, `ticker.py`, `exceptions.py`) — several findings
+were proven against the library's actual behavior, not its documentation.
+
+**Method:** each hunt scenario was walked step-by-step against the code. Every Critical
+and Major finding below is fixed, each with a regression test that reproduces the bug
+first (`tests/test_review_findings.py`, `tests/test_zerodha_adapter.py`), one commit
+per finding. Line references are to the **fixed** code (where the new logic lives);
+the scenario text describes the pre-fix flaw.
+
+Severity: **Critical** = can lose money. **Major** = can break a session. **Minor** =
+documented, fix optional.
+
+---
+
+## Critical
+
+### C1 — Ambiguous-placement handler caught the wrong exception types (dead safety net)
+`brokers/zerodha.py:68` (`_AMBIGUOUS_EXC`), `brokers/zerodha.py:267` (`place_order`)
+
+**Scenario.** `kite.place_order()` times out at the transport layer. kiteconnect's
+`_request` re-raises **raw `requests` exceptions** (`connect.py`: `raise e`), and
+`requests.exceptions.Timeout` / `requests.exceptions.ConnectionError` do **not**
+subclass the builtin `TimeoutError` / `ConnectionError` (verified:
+`issubclass(...) == False`). The old handler caught only
+`(kite_ex.NetworkException, ConnectionError, TimeoutError)` — so for a *real* transport
+timeout the order-book re-check never ran. The exception propagated,
+`handle_signal` marked the trade ABORTED and refunded risk… while the order landed at
+the exchange. Result: an untracked naked position (no SL, no manager) until restart
+reconciliation, or a duplicate exit when `_retry_exit` re-placed one that had landed.
+
+**Fix.** `_AMBIGUOUS_EXC` now covers `requests.RequestException`,
+`kite_ex.DataException` (gateway-level bad response — the request reached Kite's
+infra), `kite_ex.NetworkException`, plus the builtins; used in `place_order` and in
+`_with_backoff` for idempotent calls. Additionally, an ambiguous failure that is *not*
+found in the book is remembered by signature (symbol/side/qty/type/tag); the next
+placement with the same signature re-checks the book first and **adopts** a late
+lander instead of creating a second live order. The OrderManager's poll (C5) sweeps
+any remaining stray.
+
+**Residual risk.** An ambiguously-placed order that lands >1s after the re-check while
+*no* same-signature retry happens is only caught by the C5 sweep (≤5s) — see watch list.
+
+### C2 — REJECTED / externally-cancelled hard SL left the position naked
+`order_manager.py:493–510` (`_on_sl_update` REJECTED/CANCELLED branches)
+
+**Scenario.** Entry fills, the hard SL is *accepted* by the API and then **REJECTED by
+RMS** (margin check, trigger outside price band). `_on_sl_update` handled only
+COMPLETE; the rejection was silently ignored. The trade stayed `MANAGING`, convinced
+it was protected. For equities there is **no software stop** (only the target is
+software-monitored — `on_tick` checks the SL level only for options), so a fast adverse
+move had no exit path at all until the 15:15 square-off. Unbounded loss. Same hole for
+an SL cancelled from the Kite app by a human.
+
+**Fix.** REJECTED while `MANAGING` → CRITICAL log + immediate marketable exit
+(`SL_REJECTED`), mirroring the placement-failure path. CANCELLED while `MANAGING`
+with the id still ours → re-place protection (same semantics as startup
+reconciliation's missing-SL re-arm). Both gated on `order_id == sl_order_id`, which
+our own pre-exit swap clears *before* calling `cancel_order`, so the swap's expected
+CANCELLED confirmation stays a no-op.
+
+### C3 — Partially-filled SL/exit orders cancelled mid-swap reversed the position
+`order_manager.py:411–464` (close-fill ledger), `:111` (`qty_open`), `:466`, `:512`
+
+**Scenario A (OCO swap).** Option position 375. Underlying recovers after the cat-stop
+(stop-limit) triggered and filled 100; then the target hits → `_initiate_exit` cancels
+the SL (succeeds — it cancels the *remaining* 275) and places an exit for
+`trade.qty_filled` = **375**. Both fill ⇒ net **short 100** in a long-only options
+account, unmanaged, invisible to the square-off (the trade journals as closed).
+
+**Scenario B (escalation).** Square-off exit partially fills 500/2000; after
+`SQUAREOFF_ESCALATION_SECS` the escalation cancels it and `_retry_exit` re-places
+**2000** ⇒ oversold 500 after flat.
+
+**Fix.** Every SL/exit update folds its cumulative fills into a per-order ledger
+(`_apply_close_fills` — idempotent, so C5's poll can replay states safely).
+`qty_open = qty_filled − exit_filled` is the only quantity ever sent on the close
+side. `_sync_exit_qty` shrinks (or cancels) a working exit when late fill reports
+arrive — targeting the order **total** (its own fills included) — and grows it on late
+entry fills. Finalization happens only at `qty_open ≤ 0`, with the quantity-weighted
+average across all close fills; `_finalize_exit` is idempotent so the
+SL-filled-inside-the-gap race cannot double-book PnL or double-trip the kill switch.
+The hunt-list case "cancel succeeds but the SL fills inside the gap" now cancels the
+working exit and finalizes as `SL_HIT` (test: `test_sl_fill_during_swap_gap_…`).
+
+### C4 — Restart reconciliation only handled `state == "MANAGING"`
+`order_manager.py:923` (`reconcile_startup` replay block)
+
+**Scenario.** Process dies right after `ENTRY_PLACED` is persisted; the entry **fills
+while we're down**. On restart the old code's adoption block ran only for `MANAGING`
+trades — an `ENTRY_PLACED`/`ENTRY_FILLED`/`SL_PLACED` trade was restored and then
+*ignored*: no SL was ever placed, the orphan scan skipped the symbol (it counts as
+"adopted"), and the entry-timeout path merely cancelled the remainder. A filled
+position with **no protection and no exit logic** for the rest of the day. Similarly,
+an `EXIT_PENDING` trade whose exit completed while down was never finalized (wrong
+`is_flat()`, no journal row, kill-switch arithmetic missing a round trip).
+
+**Fix.** Before adoption decisions, the fetched order book is **replayed through
+`on_order_update`** for every restored live trade — fills/cancels/rejections that
+happened while down are processed exactly like live updates (all handlers idempotent).
+The adoption block now covers `ENTRY_FILLED`/`SL_PLACED`/`MANAGING`, and a pre-replay
+order-id snapshot prevents double-placing protection over an SL the replay just
+created. Side benefit: a trade closed by its SL while down finalizes at the **real**
+fill price from the book instead of the persisted-level guess.
+
+### C5 — No polling reconciliation backstop (promised, never implemented)
+`order_manager.py:787` (`_poll_orders`), wired into `on_clock` (`:764`)
+
+**Scenario.** `brokers/base.py:234` documents "a low-frequency get_orders() poll
+remains the reconciliation backstop" — it did not exist. Kite postbacks are
+best-effort; drop one COMPLETE and: a trade sits `EXIT_PENDING` forever; the
+escalation's `cancel raced — assuming fill` path (`process_square_off`) *continues
+without finalizing*, every pass, until the 15:25 hammer; `is_flat()` lies; the session
+exits code 1 with phantom open trades. A dropped *entry* fill is even worse — combined
+with C6's race it was a naked position.
+
+**Fix.** `on_clock` re-reads the order book every `ORDER_POLL_SECS` (5s, one
+general-bucket token) while live trades exist, replaying our orders through
+`on_order_update`. Safe because every handler is idempotent: monotonic entry-fill
+guard, per-order close-fill ledger (C3), terminal-state checks, id-matched
+REJECTED/CANCELLED handling. The same sweep **cancels any WORKING order that carries a
+live trade's tag but is unknown to the order index** — the residue of an ambiguous
+placement that landed late (closes C1's residual window). Robustness dependency: one
+exotic order type in the same account's book no longer poisons the whole fetch
+(`zerodha._norm_order`, `brokers/zerodha.py:133`).
+
+### C6 — Abort on an unconfirmed entry cancel ignored the in-flight fill
+`order_manager.py:643–673` (`_initiate_exit` defer logic), `:333` (square-off fill path)
+
+**Scenario.** 15:15 square-off starts while an entry order is working.
+`_initiate_exit` cancelled the remainder and — seeing `qty_filled == 0` — ABORTED the
+trade *immediately*. But Kite's cancel response is a **request receipt**, not an
+outcome: the fill can win the race. The COMPLETE update then arrived at a terminal
+trade and was discarded (`on_order_update` ignores `TERMINAL_STATES`) ⇒ a filled,
+naked, unexitable position from 15:15 to the 15:25 emergency hammer, in the most
+volatile minutes of the session. The same flaw fired on `RECONCILE_FLATTEN`.
+
+**Fix.** Never abort on an unconfirmed cancel. Zero-fill trades defer to the entry's
+*authoritative* terminal update: CANCELLED with no fill → abort + refund (unchanged
+path, still tested); COMPLETE/fill → adopt; and since square-off is active, the first
+fill goes **straight to a marketable exit** instead of resting an SL the next pass
+would cancel. A raced entry cancel (broker raises) also defers instead of pressing on.
+M1's paced re-attempts plus C5's poll guarantee the deferred trade is revisited.
+
+---
+
+## Major
+
+### M1 — Square-off escalation never retried trades stuck before the exit swap
+`order_manager.py:838` (`process_square_off`)
+
+**Scenario.** `start_square_off` calls `_initiate_exit`; the SL cancel hits a
+transient network error → the trade stays `MANAGING`. `process_square_off` iterated
+**only** `EXIT_PENDING` trades — nothing ever came back. The position stayed open past
+15:15 until main.py's 15:25 `square_off_all` hammer: ten minutes of unmanaged exposure
+plus broker-RMS auto-square-off penalty risk.
+
+**Fix.** Every live non-`EXIT_PENDING` trade is re-attempted on the
+`squareoff_escalation_secs` cadence (paced via `last_exit_attempt`; prompt first
+retry; no 0.25s hammering of a dead link — tested).
+
+**Termination proof for the escalation loop (hunt #7):** each pass does bounded work
+per trade (one cancel + one place, both behind the token-bucket throttle, ≤3 bounded
+backoff retries on reads); attempts are paced by `squareoff_escalation_secs`; the loop
+itself never blocks the clock pass. The outer bound is `run_live`: at `SHUTDOWN_TIME`
+(15:20) + `HARD_DEADLINE` (15:25) the engine fires the market-order hammer and exits
+regardless. With M3's price clamp, escalated orders also remain *placeable*, so under
+sustained API errors the system degrades to "retry every 20s until 15:25, then market
+out" — it cannot spin or stall.
+
+### M2 — Missing/zero `average_price` fabricated PnL and tripped the kill switch
+`order_manager.py:320` (entry), `:697` (`_finalize_exit`), `:411` (per-fill ledger)
+
+**Scenario.** An exit COMPLETE update with `average_price = 0` (Kite postbacks can
+omit it) produced `pnl = (0 − 500) × 2000 = −10,00,000`: the kill switch tripped,
+wrote the **daily lockout file**, and ended the session on a phantom loss. The
+mirror-image: `entry_avg = 0` set the option catastrophe trigger to
+`0 × (1 − pct) → 0.05` (no protection) and inflated later PnL upward, masking real
+losses against the kill switch.
+
+**Fix.** Both consumption points fall back to LTP with a CRITICAL "verify against the
+contract note" log; per-fill notional in the C3 ledger does the same.
+
+### M3 — Unbounded escalation aggression priced exits into guaranteed rejection
+`order_manager.py:221` (`_marketable_price`)
+
+**Scenario.** Aggression multiplies the offset per attempt (5 ticks × attempt #). For
+an option quoting 5.00 the sell limit goes ≤ 0 after ~20 attempts (~7 minutes into
+square-off at 20s cadence); Kite rejects non-positive limit prices, every re-placement
+bounces, and the position survives to the 15:25 hammer. Runaway *buy* prices likewise
+risk exchange price-band rejections.
+
+**Fix.** Offset clamped to `max(10% of LTP, one tick)`; result floored at one tick.
+A marketable limit only needs to cross the spread — LTP is re-read each attempt, so
+the price keeps tracking a moving market.
+
+### M4 — Watchdog reconnect and mid-session subscribes were thread-unsafe (twisted)
+`brokers/zerodha.py:427` (`subscribe`), `:444` (`_start_ticker`), `:506` (`check_heartbeat`)
+
+**Scenario.** Twisted has one global, non-restartable reactor. The watchdog built a
+*new* `KiteTicker` and called `connect()` from the **engine thread**; with the reactor
+already running, `connect()` goes straight to `connectWS` against the live reactor
+from a foreign thread (verified in vendored `ticker.py:529`: the thread is only
+spawned `if not reactor.running`). Failure modes are intermittent: wedged feed (no
+ticks ⇒ no trailing, no software target/SL for options) or reactor-state corruption.
+Mid-session option subscribes called `ws.sendMessage` from the engine thread, and
+`_ws_on_connect` iterated `_subscribed` on the ticker thread while the engine mutates
+it (`RuntimeError: set changed size during iteration` ⇒ resubscription silently lost).
+
+**Fix.** All websocket work is marshalled via `reactor.callFromThread` (twisted's one
+documented thread-safe entry): a connected-but-silent ticker is *nudged* with
+`_close()` so the factory's own auto-reconnect machinery (which resubscribes
+internally — see "clean" below) re-opens it on its own thread; a dead ticker is
+stopped and a fresh connection is scheduled on the reactor thread. `_subscribed` is
+lock-guarded on both threads.
+
+---
+
+## Minor (documented; not fixed unless noted)
+
+- **N1 — No process-instance lock.** Starting the bot twice (same day, same state
+  dir) double-manages every trade — both processes place exits/SLs. Mitigated only by
+  operator discipline (the README runbook). Recommend a pidfile/lockfile in `state/`
+  before live. Not fixed: a lockfile in `OrderManager` would break the multi-OM test
+  pattern and belongs in `main.py` (outside this review's change budget).
+- **N2 — Strategy ledger desync on adopted trades** (`strategy.py`, out of scope).
+  After a restart the strategy's per-side ledgers are empty while the OrderManager
+  adopts live trades; when an adopted trade closes, `on_trade_closed` can leave
+  `taken == 0`, permitting one extra same-side entry that day. `has_live_trade()`
+  still prevents *concurrent* duplicates. Accept for paper; revisit before live.
+- **N3 — Reconcile flat-finalize price guess for options** uses `cat_trigger` and
+  falls back to `sl_level` (underlying terms) if `cat_trigger` was never set —
+  distorting journal/kill-switch numbers in that corner. After C4's replay the real
+  fill price is used whenever the book has it; the guess survives only when the book
+  is silent. Accept.
+- **N4 — `_place_hard_sl` failure path passes `entry_placed_at` as `now`**
+  (`order_manager.py:401`) — `last_exit_attempt` starts stale, so the first escalation
+  fires sooner than configured. Conservative direction; accept.
+- **N5 — Journal loses `sl_order_id` on the target path** (cleared during the swap;
+  the journal row records empty). Audit-trail cosmetics; the order id remains in the
+  state file's `exit_order_fills`/logs. Accept.
+- **N6 — `_norm_order` brittleness** — fixed as part of C1/C5 (unknown `order_type`
+  normalizes to MARKET with a warning instead of raising and poisoning the fetch).
+- **N7 — Watchdog with a dead token** (mid-session token invalidation) re-creates a
+  ticker every `ws_watchdog_secs`; each attempt fails auth and is closed. Bounded
+  (one at a time, retries stopped on the old one), loud, but log-noisy. Accept; see
+  the token-invalidation walkthrough below.
+
+---
+
+## Hunt-list categories with no (remaining) findings — stated explicitly
+
+- **Trailing never-loosens invariant (hunt #5): clean.** `_maybe_trail`
+  (`order_manager.py:584`) computes the candidate from the close, requires
+  `(candidate − sl_level) · d > 0` before acting, asserts the same, updates local
+  state, and **reverts `sl_level` on modify failure** — so local state never assumes a
+  broker modify succeeded. Tick-rounding cannot loosen the broker trigger (equal-tick
+  rounding ⇒ no-op modify). Options trail only software state (the broker cat-stop is
+  intentionally static), enforced via the on-tick software stop. Synthetic candles
+  after a feed gap repeat the previous close ⇒ no profit increase ⇒ no tightening, and
+  loosening is structurally impossible. Covered by existing tests
+  (`test_trailing_activates_only_at_1R_and_never_loosens`).
+- **Reconnect resubscription (hunt #8): clean** (proven against vendored source).
+  `KiteTicker._on_open` calls `resubscribe()` on every non-first connect
+  (`ticker.py:684`), *and* the user `on_connect` callback fires per successful
+  connection, re-sending the full `_subscribed` set in FULL mode. Duplicate
+  subscriptions are idempotent server-side. Stale/duplicate ticks after reconnect are
+  dropped by `DataHandler`'s out-of-order guard; candle volume is cumulative-diff
+  based, so re-delivered ticks cannot double-count volume.
+- **Thread races inside OrderManager (hunt #3): clean by design.** Live order updates
+  and ticks are *enqueued* by the ticker thread and drained on the single engine
+  thread (`main.py:84`, `_drain_queue`); PaperBroker callbacks are synchronous on the
+  engine thread. No OrderManager state needs locks; the adapter-side races that did
+  exist were M4. The callback-vs-poll double-processing concern is answered by
+  idempotent handlers (C3/C5), tested via replayed updates.
+- **Mid-session token invalidation at 13:00 (hunt #7): acceptable degraded posture.**
+  Walked: every REST call raises `TokenException` (not retried — correct); all
+  OrderManager call sites catch and keep the trade in a retryable state; the **hard SL
+  keeps resting at the broker** (the design's crash answer); the ticker fails
+  reconnect loudly (`on_noreconnect`) and the watchdog keeps trying (N7); square-off
+  attempts retry every 20s and the session terminates via the 15:25 hammer + exit
+  code 1. Recovery requires operator re-auth + restart, which reconciliation (C4) now
+  handles for every state. No fix required beyond what's above.
+- **Numerics (hunt #10): clean after M3.** Every price sent broker-ward passes
+  `round_to_tick` (entry, SL trigger+limit, trail modifies, exits, clamp floor);
+  trigger comparisons use signed-side inequalities on ticks, not equality; the only
+  float-dust effect is a possible no-op modify (harmless).
+
+---
+
+## Residual risks — watch during paper trading
+
+1. **The ambiguous-placement tail (C1/C5).** If a placement times out, isn't in the
+   book at +1s, and lands later, it is adopted on the next same-signature placement or
+   cancelled by the poll sweep within ~5s — but a fill in that window creates position
+   drift that only `_reconcile_trade`'s NOT-FLAT/critical logs surface. *Watch for:*
+   `untracked WORKING order` and `RECONCILE MISMATCH` log lines; any of these in paper
+   is a red flag to investigate before live.
+2. **Position-feed lag vs. corrective action.** `_reconcile_trade` deliberately only
+   *logs* a post-exit position mismatch (Kite's positions API can lag fills by
+   seconds; auto-flattening on a stale read would itself create the duplicate-order
+   bug this review hunts). If paper trading shows real mismatches, add a
+   delayed/confirmed corrective pass rather than an immediate one.
+3. **Modify-vs-fill races on exit shrink (C3).** `_sync_exit_qty` can lose a race
+   (exit fills past the new target before the modify lands). The ledger then shows
+   `qty_open < 0`; finalization still happens and the reconcile check flags the
+   residual. *Watch for:* `exit qty sync raced` warnings paired with non-flat EOD.
+4. **Escalation under sustained API failure.** Proven to terminate via the 15:25
+   hammer, but between 15:15 and 15:25 fills depend on Kite accepting *something*.
+   *Watch:* counts of `escalated exit placement failed` per session; more than a
+   handful means the throttle budget or clamp needs tuning.
+5. **Order-poll cadence (5s)** is a deliberate latency/budget trade-off (3/s general
+   bucket shared with LTP lookups). If paper shows stale-update gaps mattering (e.g.,
+   SL fills detected only by poll), lower `ORDER_POLL_SECS` before raising order rate.
+6. **N1/N2** above (double-start, strategy ledger after restart) are operational
+   risks left open by design — keep them in the morning runbook.
