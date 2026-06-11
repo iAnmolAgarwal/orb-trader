@@ -363,3 +363,62 @@ class TestC5PollBackstop:
         om.on_clock(NOW + timedelta(seconds=7))   # past the interval
         assert calls["n"] == 1
         assert sum(1 for op in broker.ops if op[0] == "place") == n_after_first
+
+
+# ---------------------------------------------------------------------------
+# M1 — process_square_off only iterated EXIT_PENDING trades: anything stuck
+# pre-exit (an SL cancel that raced or failed when square-off started) was
+# never retried and stayed open until the 15:25 emergency hammer.
+# ---------------------------------------------------------------------------
+
+class TestM1SquareOffStuckTrades:
+    def test_stuck_managing_trade_is_retried(self, env):
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+
+        orig_cancel = broker.cancel_order
+        calls = {"n": 0}
+
+        def flaky_cancel(order_id):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ConnectionError("transient network error")
+            return orig_cancel(order_id)
+
+        broker.cancel_order = flaky_cancel
+        t0 = NOW.replace(hour=15, minute=15, second=0)
+        om.start_square_off("TIME_SQUAREOFF", t0)
+        assert trade.state == "MANAGING"         # first attempt failed
+        assert trade.exit_order_id is None
+
+        om.on_clock(t0 + timedelta(seconds=1))   # escalation pass retries
+        assert trade.state == "EXIT_PENDING"
+        assert trade.exit_order_id is not None
+        broker.fill(trade.exit_order_id, 499.5)
+        assert trade.state == "JOURNALED"
+        assert trade.exit_reason == "TIME_SQUAREOFF"
+
+    def test_retry_is_paced_by_escalation_interval(self, env):
+        """The retry must not hammer the broker every 0.25s clock pass."""
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+
+        calls = {"n": 0}
+
+        def dead_cancel(order_id):
+            calls["n"] += 1
+            raise ConnectionError("network down")
+
+        broker.cancel_order = dead_cancel
+        t0 = NOW.replace(hour=15, minute=15, second=0)
+        om.start_square_off("TIME_SQUAREOFF", t0)          # attempt 1
+        om.process_square_off(t0 + timedelta(seconds=1))   # prompt first retry
+        assert calls["n"] == 2
+        om.process_square_off(t0 + timedelta(seconds=5))   # inside the interval
+        om.process_square_off(t0 + timedelta(seconds=10))
+        assert calls["n"] == 2                             # paced, not hammered
+        om.process_square_off(t0 + timedelta(seconds=21))  # interval elapsed
+        assert calls["n"] == 3
+        assert trade.state == "MANAGING"                   # still down, still trying

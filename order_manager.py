@@ -810,9 +810,21 @@ class OrderManager:
 
     def process_square_off(self, now: datetime) -> None:
         """Escalation loop: any exit unfilled for SQUAREOFF_ESCALATION_SECS is
-        cancelled and re-placed at a more aggressive marketable price."""
+        cancelled and re-placed at a more aggressive marketable price. Trades
+        stuck BEFORE the exit swap (a cancel that raced or failed when
+        square-off started, an entry that filled after it) are re-attempted on
+        the same cadence — they used to be skipped entirely (REVIEW M1)."""
         for trade in list(self.trades.values()):
+            if not trade.is_live:
+                continue
             if trade.state != "EXIT_PENDING":
+                if (trade.last_exit_attempt is None
+                        or (now - trade.last_exit_attempt).total_seconds()
+                        >= self.settings.squareoff_escalation_secs):
+                    trade.last_exit_attempt = now
+                    self._initiate_exit(trade,
+                                        self.squareoff_reason or "TIME_SQUAREOFF",
+                                        now)
                 continue
             if trade.exit_order_id is None:
                 self._retry_exit(trade, now)
