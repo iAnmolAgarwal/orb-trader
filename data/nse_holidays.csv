@@ -1,0 +1,9 @@
+date,description
+# PLACEHOLDER SEED — verify against the official NSE trading-holiday list
+# (https://www.nseindia.com → Resources → Holidays) and keep this file
+# current. The bot warns at startup when no future dates exist here.
+2026-01-26,Republic Day (placeholder — verify)
+2026-04-03,Good Friday (placeholder — verify)
+2026-04-14,Dr. Ambedkar Jayanti (placeholder — verify)
+2026-10-02,Mahatma Gandhi Jayanti (placeholder — verify)
+2026-12-25,Christmas (placeholder — verify)
