@@ -128,3 +128,53 @@ class TestC3QuantityDrift:
         assert trade.state == "JOURNALED"
         assert trade.pnl == pytest.approx((510.0 - 500.0) * 1200)
         assert sl_id  # silence unused warning; SL was cancelled by the swap
+
+
+# ---------------------------------------------------------------------------
+# C2 — a hard SL that gets REJECTED (RMS/price band) or CANCELLED externally
+# leaves the position naked; equities have NO software stop fallback
+# ---------------------------------------------------------------------------
+
+class TestC2NakedSL:
+    def test_sl_rejected_exits_position_immediately(self, env):
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+        sl_id = trade.sl_order_id
+        assert trade.state == "MANAGING"
+
+        broker.emit(sl_id, status=OrderStatus.REJECTED)
+        assert trade.state == "EXIT_PENDING"
+        exit_op = broker.places()[-1]
+        assert (exit_op[2], exit_op[3], exit_op[4]) == (Side.SELL, 2000,
+                                                        OrderType.LIMIT)
+        broker.fill(exit_op[1], 499.0)
+        assert trade.state == "JOURNALED"
+        assert trade.exit_reason == "SL_REJECTED"
+
+    def test_sl_cancelled_externally_is_replaced(self, env):
+        """Operator fat-fingers the SL away in the Kite app: the bot must
+        re-arm crash protection, exactly like startup reconciliation does."""
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+        old_sl = trade.sl_order_id
+
+        broker.cancelled(old_sl)                # CANCELLED update, NOT ours
+        assert trade.state == "MANAGING"
+        assert trade.sl_order_id is not None and trade.sl_order_id != old_sl
+        new_sl = broker.places()[-1]
+        assert (new_sl[3], new_sl[4], new_sl[6]) == (2000, OrderType.SL_M, 495.0)
+
+    def test_own_swap_cancel_does_not_replace_sl(self, env):
+        """The target swap's own cancel must NOT trigger the re-arm path."""
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+        sl_id = trade.sl_order_id
+
+        om.on_tick(eq_tick(510.10))             # swap: cancel SL, place exit
+        n_places = len(broker.places())
+        broker.emit(sl_id, status=OrderStatus.CANCELLED)   # broker confirms
+        assert len(broker.places()) == n_places            # no new SL
+        assert trade.state == "EXIT_PENDING"

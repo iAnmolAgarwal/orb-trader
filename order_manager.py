@@ -450,8 +450,27 @@ class OrderManager:
                                 trade.trade_id, trade.qty_open)
                 trade.sl_order_id = None
                 self._initiate_exit(trade, reason, order.placed_at)
-        # CANCELLED is expected when we cancel it ourselves pre-exit; any
-        # fills it carried were folded into the ledger above.
+        elif order.status == OrderStatus.REJECTED:
+            # the resting protection NEVER existed (RMS/price-band rejection):
+            # the position is naked and equities have no software stop — get
+            # out now, mirroring the placement-failure path (REVIEW C2)
+            if order.order_id == trade.sl_order_id and trade.state == "MANAGING":
+                logger.critical("hard SL REJECTED for %s (%s) — position is "
+                                "NAKED; exiting immediately", trade.trade_id,
+                                order.status_message)
+                trade.sl_order_id = None
+                self._initiate_exit(trade, "SL_REJECTED", order.placed_at)
+        elif order.status == OrderStatus.CANCELLED:
+            # our own pre-exit swap clears sl_order_id BEFORE cancelling; if
+            # the id still matches, someone else pulled our protection — re-arm
+            if (order.order_id == trade.sl_order_id and trade.state == "MANAGING"
+                    and trade.qty_open > 0):
+                logger.critical("hard SL for %s CANCELLED externally — "
+                                "re-placing protection NOW", trade.trade_id)
+                trade.sl_order_id = None
+                self._place_hard_sl(trade)
+            # otherwise: expected confirmation of our own cancel; any fills it
+            # carried were folded into the ledger above.
 
     def _on_exit_update(self, trade: Trade, order: Order) -> None:
         delta = self._apply_close_fills(trade, order)
