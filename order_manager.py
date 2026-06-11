@@ -312,6 +312,17 @@ class OrderManager:
             trade.qty_filled = order.filled_qty
             trade.entry_avg = order.avg_fill_price or trade.entry_avg
             if first_fill:
+                if trade.entry_avg <= 0:
+                    # missing average price would poison the catastrophe-stop
+                    # trigger (premium * pct of ZERO) and the PnL (REVIEW M2)
+                    sig = trade.signal
+                    fb = (sig.option_premium_est if sig.kind == "INDEX_OPTION"
+                          else sig.entry_ref)
+                    trade.entry_avg = self._ltp(sig.execution_token, fb)
+                    logger.critical("entry fill for %s reported NO average "
+                                    "price — approximating with LTP %.2f; "
+                                    "verify against the contract note",
+                                    trade.trade_id, trade.entry_avg)
                 trade.entry_time = order.placed_at
                 self._transition(trade, "ENTRY_FILLED")
                 if self.squareoff_active:
@@ -675,6 +686,14 @@ class OrderManager:
                        reason: str) -> None:
         if trade.state not in LIVE_STATES:
             return  # already finalized via another update path — never double-book
+        if not exit_avg or exit_avg <= 0:
+            sig = trade.signal
+            fb = (sig.option_premium_est if sig.kind == "INDEX_OPTION"
+                  else sig.entry_ref)
+            exit_avg = self._ltp(sig.execution_token, fb)
+            logger.critical("no exit price known for %s — approximating with "
+                            "LTP %.2f for accounting; verify against the "
+                            "contract note (REVIEW M2)", trade.trade_id, exit_avg)
         trade.exit_avg = exit_avg
         trade.exit_time = ts
         trade.exit_reason = reason

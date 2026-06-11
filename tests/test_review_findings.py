@@ -366,6 +366,37 @@ class TestC5PollBackstop:
 
 
 # ---------------------------------------------------------------------------
+# M2 — a COMPLETE update carrying average_price=0 produced
+# pnl = (0 - entry) * qty: a phantom seven-figure loss that tripped the
+# kill switch and wrote a lockout file for the whole day.
+# ---------------------------------------------------------------------------
+
+class TestM2MissingAveragePrice:
+    def test_exit_complete_with_zero_avg_uses_ltp_not_zero(self, env):
+        broker, risk, journal, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+        broker.ltp[EQ_TOKEN] = 510.10
+        om.on_tick(eq_tick(510.10))
+        exit_id = trade.exit_order_id
+
+        broker.emit(exit_id, status=OrderStatus.COMPLETE, filled_qty=2000,
+                    avg=0.0)                       # broker sent no price
+        assert trade.state == "JOURNALED"
+        assert trade.exit_avg == pytest.approx(510.10)
+        assert trade.pnl == pytest.approx((510.10 - 500.0) * 2000)
+        assert not risk.tripped                    # no phantom kill switch
+
+    def test_entry_fill_with_zero_avg_uses_ltp_for_cat_stop(self, env):
+        broker, _, _, om = env
+        trade = om.handle_signal(opt_signal(), NOW)
+        broker.fill(trade.entry_order_id, 0.0)     # fill with missing avg
+        assert trade.entry_avg == pytest.approx(100.0)   # option LTP
+        # catastrophe trigger derived from LTP, not from zero
+        assert trade.cat_trigger == pytest.approx(60.0)
+
+
+# ---------------------------------------------------------------------------
 # M1 — process_square_off only iterated EXIT_PENDING trades: anything stuck
 # pre-exit (an SL cancel that raced or failed when square-off started) was
 # never retried and stayed open until the 15:25 emergency hammer.
