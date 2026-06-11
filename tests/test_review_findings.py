@@ -14,8 +14,8 @@ from journal import TradeJournal
 from order_manager import OrderManager
 from risk_manager import RiskManager
 from tests.test_order_manager import (EQ_TOKEN, FUT_TOKEN, NOW, OPT_TOKEN,
-                                      TODAY, MockBroker, candle, eq_signal,
-                                      eq_tick, fut_tick, opt_signal)
+                                      TODAY, MockBroker, _om2, candle,
+                                      eq_signal, eq_tick, fut_tick, opt_signal)
 
 
 @pytest.fixture
@@ -239,3 +239,61 @@ class TestC6AbortRace:
         broker.cancelled(trade.entry_order_id)   # broker confirms: no fill
         assert trade.state == "ABORTED"
         assert risk.trades_taken == 0
+
+
+# ---------------------------------------------------------------------------
+# C4 — crash windows: reconciliation only adopted state == MANAGING. A crash
+# between entry placement and SL placement (ENTRY_PLACED / ENTRY_FILLED /
+# SL_PLACED) or during an exit (EXIT_PENDING) left fills made while we were
+# down without protection, and completed exits unfinalized.
+# ---------------------------------------------------------------------------
+
+class TestC4CrashWindows:
+    def test_entry_filled_while_down_gets_protective_sl(self, env, tmp_path):
+        from brokers.base import Position
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        assert trade.state == "ENTRY_PLACED"     # persisted; process "dies" here
+
+        # while down: the entry filled at the exchange
+        entry = broker.orders[trade.entry_order_id]
+        entry.status = OrderStatus.COMPLETE
+        entry.filled_qty = 2000
+        entry.avg_fill_price = 500.0
+        broker.positions = [Position("RELIANCE", "NSE", 2000, 500.0,
+                                     tag=trade.trade_id)]
+
+        om2 = _om2(broker, tmp_path)
+        n_places = len(broker.places())
+        om2.reconcile_startup(NOW)
+
+        adopted = om2.trades[trade.trade_id]
+        assert adopted.state == "MANAGING"
+        assert adopted.qty_filled == 2000
+        new_orders = broker.places()[n_places:]
+        assert len(new_orders) == 1              # exactly one new order: the SL
+        assert (new_orders[0][3], new_orders[0][4], new_orders[0][6]) == (
+            2000, OrderType.SL_M, 495.0)
+        assert adopted.sl_order_id == new_orders[0][1]
+
+    def test_exit_completed_while_down_is_finalized(self, env, tmp_path):
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+        om.on_tick(eq_tick(510.10))              # target -> exit placed
+        assert trade.state == "EXIT_PENDING"     # process "dies" here
+        exit_id = trade.exit_order_id
+
+        # while down: the exit filled
+        broker.orders[exit_id].status = OrderStatus.COMPLETE
+        broker.orders[exit_id].filled_qty = 2000
+        broker.orders[exit_id].avg_fill_price = 510.0
+        broker.positions = []
+
+        om2 = _om2(broker, tmp_path)
+        om2.reconcile_startup(NOW)
+        t = om2.trades[trade.trade_id]
+        assert t.state == "JOURNALED"
+        assert t.exit_reason == "TARGET_HIT"
+        assert t.pnl == pytest.approx((510.0 - 500.0) * 2000)
+        assert om2.is_flat()

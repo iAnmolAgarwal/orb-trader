@@ -870,6 +870,22 @@ class OrderManager:
             raise
 
         working_by_id = {o.order_id: o for o in orders if o.status.is_working}
+        book_by_id = {o.order_id: o for o in orders}
+        pre_existing = set(self._order_index)
+
+        # Replay the authoritative book through the normal handlers FIRST:
+        # everything that happened while we were down — entry fills, SL fills,
+        # rejections, cancels — is processed exactly like a live update (all
+        # handlers are idempotent). A crash between entry fill and SL
+        # placement gets its protection placed right here (REVIEW C4).
+        for oid, (tid, _role) in list(self._order_index.items()):
+            trade = self.trades.get(tid)
+            if trade is None or not trade.is_live:
+                continue
+            order = book_by_id.get(oid)
+            if order is not None:
+                self.on_order_update(order)
+
         adopted_symbols: set[tuple[str, str]] = set()
 
         for trade in list(self.trades.values()):
@@ -885,7 +901,8 @@ class OrderManager:
             pos_qty = sum(p.qty for p in positions
                           if (p.symbol, p.exchange) == (sig.execution_symbol,
                                                         sig.execution_exchange))
-            if trade.state == "MANAGING" and trade.qty_filled > 0:
+            if (trade.state in ("ENTRY_FILLED", "SL_PLACED", "MANAGING")
+                    and trade.qty_filled > 0):
                 if pos_qty == 0:
                     # the resting SL (or RMS) closed it while we were down
                     logger.warning("adopted trade %s found already flat — "
@@ -896,7 +913,11 @@ class OrderManager:
                     self._finalize_exit(trade, exit_px, now, "SL_HIT")
                     continue
                 if (trade.sl_order_id is None
-                        or trade.sl_order_id not in working_by_id):
+                        or (trade.sl_order_id in pre_existing
+                            and trade.sl_order_id not in working_by_id)):
+                    # an SL placed during the replay above is NOT in the
+                    # (stale) fetched book — pre_existing keeps us from
+                    # doubling protection on it
                     logger.critical("adopted trade %s has NO working SL — "
                                     "re-placing protection now", trade.trade_id)
                     trade.sl_order_id = None
