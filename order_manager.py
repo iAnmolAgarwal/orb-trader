@@ -296,6 +296,10 @@ class OrderManager:
             self._on_exit_update(trade, order)
 
     def _on_entry_update(self, trade: Trade, order: Order) -> None:
+        if order.status.is_terminal:
+            # settle this FIRST: actions below (exit during square-off) must
+            # not try to cancel an entry the broker already finalized
+            trade.entry_done = True
         if order.filled_qty > trade.qty_filled:
             first_fill = trade.qty_filled == 0
             trade.qty_filled = order.filled_qty
@@ -303,7 +307,14 @@ class OrderManager:
             if first_fill:
                 trade.entry_time = order.placed_at
                 self._transition(trade, "ENTRY_FILLED")
-                self._place_hard_sl(trade)
+                if self.squareoff_active:
+                    # no point resting an SL we would cancel on the next pass —
+                    # the fill won a race against square-off; exit it now
+                    self._initiate_exit(trade,
+                                        self.squareoff_reason or "TIME_SQUAREOFF",
+                                        order.placed_at)
+                else:
+                    self._place_hard_sl(trade)
             elif trade.sl_order_id is not None:
                 # partial-fill top-up: the protective qty tracks the fill
                 try:
@@ -607,16 +618,24 @@ class OrderManager:
             try:
                 self.broker.cancel_order(trade.entry_order_id)
             except Exception:
-                logger.warning("entry-remainder cancel raced for %s", trade.trade_id)
+                # ambiguous: the entry may have just gone terminal WITH a fill —
+                # wait for its authoritative update before deciding (REVIEW C6)
+                logger.warning("entry-remainder cancel raced for %s — deferring "
+                               "to the entry update", trade.trade_id)
+                trade.pending_exit_reason = reason
+                self._persist()
+                return
             trade.entry_done = True
             if trade.state in TERMINAL_STATES:
                 return  # a synchronous cancel callback already settled the trade
         if trade.qty_filled == 0:
-            self.risk.refund_unfilled(SizedOrderPlan(
-                signal=sig, qty=trade.qty_planned, lots=trade.lots,
-                est_margin=trade.est_margin, risk_amount=trade.risk_amount))
-            self._transition(trade, "ABORTED")
-            self._notify_closed(trade, "ABORTED")
+            # nothing confirmed filled — but a cancel acknowledgement is only a
+            # request RECEIPT; a fill may still be in flight. Never abort here:
+            # a terminal trade ignores all further updates, so an aborted-but-
+            # filled entry would ride naked. The entry's authoritative update
+            # aborts (CANCELLED, no fill) or adopts the position (REVIEW C6).
+            trade.pending_exit_reason = reason
+            self._persist()
             return
         if trade.qty_open <= 0:
             # everything already closed by earlier SL/exit fills

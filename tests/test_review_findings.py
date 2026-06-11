@@ -178,3 +178,64 @@ class TestC2NakedSL:
         broker.emit(sl_id, status=OrderStatus.CANCELLED)   # broker confirms
         assert len(broker.places()) == n_places            # no new SL
         assert trade.state == "EXIT_PENDING"
+
+
+# ---------------------------------------------------------------------------
+# C6 — square-off on an unfilled entry: a cancel is only a request receipt.
+# Aborting immediately turned an in-flight fill into an untracked naked
+# position (terminal trades ignore all further updates).
+# ---------------------------------------------------------------------------
+
+class TestC6AbortRace:
+    def test_cancel_success_then_fill_is_adopted_and_exited(self, env):
+        """Cancel 'succeeds' (request accepted) but the fill had already won
+        the race at the exchange: the trade must adopt the fill and exit it,
+        not sit ABORTED while the position rides."""
+        broker, risk, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        assert trade.state == "ENTRY_PLACED"
+
+        t0 = NOW.replace(hour=15, minute=15, second=0)
+        om.start_square_off("TIME_SQUAREOFF", t0)
+        assert ("cancel", trade.entry_order_id) in broker.ops
+        assert trade.state != "ABORTED"          # cancel receipt != no fill
+
+        broker.fill(trade.entry_order_id, 500.0)  # the fill wins the race
+        assert trade.qty_filled == 2000
+        # square-off is active: straight to a marketable exit, no resting SL
+        exit_op = broker.places()[-1]
+        assert (exit_op[2], exit_op[3], exit_op[4]) == (Side.SELL, 2000,
+                                                        OrderType.LIMIT)
+        assert trade.state == "EXIT_PENDING"
+        broker.fill(exit_op[1], 499.5)
+        assert trade.state == "JOURNALED"
+        assert trade.exit_reason == "TIME_SQUAREOFF"
+        assert risk.trades_taken == 1            # never wrongly refunded
+
+    def test_cancel_raced_terminal_defers_to_update(self, env):
+        """cancel_order raising (order already terminal) must not abort —
+        the authoritative entry update decides."""
+        broker, risk, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        # simulate 'already terminal at the broker' so the cancel raises
+        broker.orders[trade.entry_order_id].status = OrderStatus.COMPLETE
+
+        t0 = NOW.replace(hour=15, minute=15, second=0)
+        om.start_square_off("TIME_SQUAREOFF", t0)
+        assert trade.state == "ENTRY_PLACED"     # deferred, not ABORTED
+
+        broker.emit(trade.entry_order_id, status=OrderStatus.COMPLETE,
+                    filled_qty=2000, avg=500.0)
+        assert trade.state == "EXIT_PENDING"     # adopted and exiting
+        assert risk.trades_taken == 1
+
+    def test_confirmed_cancel_with_no_fill_still_aborts(self, env):
+        """The authoritative CANCELLED update with zero fill must still abort
+        and refund — deferral never strands a dead trade."""
+        broker, risk, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        t0 = NOW.replace(hour=15, minute=15, second=0)
+        om.start_square_off("TIME_SQUAREOFF", t0)
+        broker.cancelled(trade.entry_order_id)   # broker confirms: no fill
+        assert trade.state == "ABORTED"
+        assert risk.trades_taken == 0
