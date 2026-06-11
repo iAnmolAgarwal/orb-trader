@@ -86,6 +86,29 @@ class TestC3QuantityDrift:
         assert trade.pnl == pytest.approx((499.0 - 500.0) * 2000)
         assert trade.exit_filled == 2000
 
+    def test_late_report_with_fills_on_both_exits_keeps_totals_right(self, env):
+        """The working exit already has its own partial fills when the old
+        exit's late report arrives: the modify must target qty_open PLUS the
+        working order's own fills (Kite's quantity is the order TOTAL)."""
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+        t0 = NOW.replace(hour=15, minute=15, second=0)
+        om.start_square_off("TIME_SQUAREOFF", t0)
+        exit1 = broker.places()[2][1]
+        om.on_clock(t0 + timedelta(seconds=21))
+        exit2 = broker.places()[3][1]
+
+        broker.emit(exit2, status=OrderStatus.OPEN, filled_qty=200, avg=499.0)
+        broker.emit(exit1, status=OrderStatus.CANCELLED, filled_qty=500, avg=499.0)
+        assert trade.qty_open == 1300
+        assert broker.orders[exit2].qty == 1500    # 1300 open + 200 own fills
+
+        broker.fill(exit2, 499.0)                  # completes at total 1500
+        assert trade.state == "JOURNALED"
+        assert trade.exit_filled == 2000
+        assert trade.pnl == pytest.approx((499.0 - 500.0) * 2000)
+
     def test_sl_fill_during_swap_gap_cancels_working_exit(self, env):
         """Target swap raced: the SL filled the WHOLE position before the
         cancel landed. The working exit must be cancelled, not left to flip

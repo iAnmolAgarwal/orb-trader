@@ -448,13 +448,16 @@ class OrderManager:
         position. Symmetrically, late entry fills grow it."""
         if trade.exit_order_id is None:
             return
-        remaining = trade.qty_open
+        # the broker's quantity field is the order TOTAL: fills already made
+        # by the working order itself stay inside its own quantity
+        own_fills = trade.exit_order_fills.get(trade.exit_order_id, (0, 0.0))[0]
+        target_qty = trade.qty_open + own_fills
         try:
-            if remaining <= 0:
+            if trade.qty_open <= 0:
                 exit_id, trade.exit_order_id = trade.exit_order_id, None
                 self.broker.cancel_order(exit_id)
             else:
-                self.broker.modify_order(trade.exit_order_id, qty=remaining)
+                self.broker.modify_order(trade.exit_order_id, qty=target_qty)
         except Exception:
             logger.warning("exit qty sync raced for %s — deferring to its "
                            "order update", trade.trade_id, exc_info=True)
