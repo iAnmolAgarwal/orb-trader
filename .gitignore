@@ -1,0 +1,23 @@
+# Secrets & credentials — never commit
+.env
+*.token
+kite_token.json
+
+# Runtime artifacts
+state/
+logs/
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

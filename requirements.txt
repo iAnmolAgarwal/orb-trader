@@ -1,0 +1,12 @@
+# Pinned direct dependencies (resolved on Python 3.13.4, 2026-06-12).
+# NOTE: pandas-ta is deliberately ABSENT. Its published build needs numpy<2,
+# which has no wheels for Python 3.13, and its EWM-form RSI does not match a
+# classic SMA-seeded Wilder RSI in the seed region. RSI and session VWAP are
+# implemented natively (strategy.py / data_handler.py) and validated against
+# hand-computed fixtures in tests/test_indicators.py. See README → Assumptions.
+kiteconnect==5.2.0
+pandas==3.0.3
+python-dotenv==1.2.2
+pytest==9.0.3
+pytest-mock==3.15.1
+freezegun==1.5.5
