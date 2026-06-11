@@ -37,6 +37,7 @@ from pathlib import Path
 
 from kiteconnect import KiteConnect, KiteTicker
 from kiteconnect import exceptions as kite_ex
+from requests import exceptions as req_ex
 
 from brokers.base import (BaseBroker, Order, OrderStatus, OrderType,
                           OrderUpdateCallback, Position, Side, Tick,
@@ -51,6 +52,17 @@ _ORDER_TYPE_MAP = {
     OrderType.SL: KiteConnect.ORDER_TYPE_SL,
     OrderType.SL_M: KiteConnect.ORDER_TYPE_SLM,
 }
+
+
+# Exceptions after which the request MAY have reached the OMS. kiteconnect
+# re-raises RAW requests exceptions on transport failures, and requests'
+# Timeout/ConnectionError do NOT subclass the builtin TimeoutError/
+# ConnectionError — catching only the builtins misses every real transport
+# timeout (REVIEW C1). DataException is a gateway-level bad response (the
+# request reached Kite's infra); NetworkException is Kite's own OMS-link
+# error. After ANY of these: never assume not-placed.
+_AMBIGUOUS_EXC = (kite_ex.NetworkException, kite_ex.DataException,
+                  req_ex.RequestException, ConnectionError, TimeoutError)
 
 
 class TokenBucket:
@@ -81,7 +93,7 @@ def _with_backoff(fn, *, attempts: int = 3, base: float = 0.5, what: str = "call
     for attempt in range(1, attempts + 1):
         try:
             return fn()
-        except (kite_ex.NetworkException, ConnectionError, TimeoutError) as exc:
+        except _AMBIGUOUS_EXC as exc:
             if attempt == attempts:
                 raise
             delay = base * (2 ** (attempt - 1)) * (1 + random.random() * 0.5)
@@ -115,13 +127,21 @@ def _norm_status(raw: str) -> OrderStatus:
 
 
 def _norm_order(row: dict) -> Order:
+    try:
+        order_type = OrderType(row.get("order_type") or "MARKET")
+    except ValueError:
+        # an exotic/manual order type in the SAME account's book must not
+        # poison the whole fetch — the reconciliation poll depends on it
+        logger.warning("unknown order_type %r on order %s — normalizing as "
+                       "MARKET", row.get("order_type"), row.get("order_id"))
+        order_type = OrderType.MARKET
     return Order(
         order_id=str(row.get("order_id", "")),
         symbol=row.get("tradingsymbol", ""),
         exchange=row.get("exchange", ""),
         side=Side.BUY if row.get("transaction_type") == "BUY" else Side.SELL,
         qty=int(row.get("quantity") or 0),
-        order_type=OrderType(row.get("order_type", "MARKET")),
+        order_type=order_type,
         price=float(row["price"]) if row.get("price") else None,
         trigger_price=float(row["trigger_price"]) if row.get("trigger_price") else None,
         product=row.get("product", "MIS"),
@@ -197,6 +217,7 @@ class ZerodhaBroker(BaseBroker):
         self._on_tick: TickCallback | None = None
         self._order_cb: OrderUpdateCallback | None = None
         self._known_order_ids: set[str] = set()
+        self._ambiguous_sigs: set[tuple] = set()
         self.last_tick_monotonic: float | None = None
 
     # ------------------------------------------------------------------ REST
@@ -240,6 +261,19 @@ class ZerodhaBroker(BaseBroker):
 
     def place_order(self, symbol, exchange, side, qty, order_type, price=None,
                     trigger_price=None, product="MIS", tag="") -> str:
+        sig_key = (symbol, exchange, side.value, int(qty), order_type.value,
+                   tag or "")
+        if sig_key in self._ambiguous_sigs:
+            # an earlier placement with this exact signature died ambiguously
+            # and was not in the book at the time — it may have landed since.
+            # Re-check before placing again, or BOTH could end up working.
+            found = self._find_landed_order(symbol, side, qty, order_type, tag)
+            if found is not None:
+                logger.warning("earlier ambiguous placement DID land as %s — "
+                               "adopting it instead of re-placing", found)
+                self._ambiguous_sigs.discard(sig_key)
+                self._known_order_ids.add(found)
+                return found
         self._order_bucket.acquire()
         kwargs = dict(
             variety=KiteConnect.VARIETY_REGULAR,
@@ -257,7 +291,7 @@ class ZerodhaBroker(BaseBroker):
             kwargs["trigger_price"] = trigger_price
         try:
             order_id = str(self.kite.place_order(**kwargs))
-        except (kite_ex.NetworkException, ConnectionError, TimeoutError) as exc:
+        except _AMBIGUOUS_EXC as exc:
             # AMBIGUOUS failure: the order may have reached the exchange.
             # NEVER blind-retry — re-fetch the book and look for it (§5.2).
             logger.warning("place_order transport failure (%s) — checking the "
@@ -268,6 +302,9 @@ class ZerodhaBroker(BaseBroker):
                 logger.warning("order DID land as %s — adopting it", found)
                 self._known_order_ids.add(found)
                 return found
+            # remember the signature: if it lands late, the next same-shaped
+            # placement adopts it (and the OrderManager's poll sweeps strays)
+            self._ambiguous_sigs.add(sig_key)
             raise RuntimeError(f"place_order failed and no matching order found "
                                f"in the book: {exc}") from exc
         self._known_order_ids.add(order_id)
