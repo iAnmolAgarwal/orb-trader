@@ -55,6 +55,12 @@ logger = logging.getLogger("orb.orders")
 LIVE_STATES = ("ENTRY_PLACED", "ENTRY_FILLED", "SL_PLACED", "MANAGING", "EXIT_PENDING")
 TERMINAL_STATES = ("JOURNALED", "ABORTED")
 
+# Broker order pushes are best-effort (Kite postbacks can be dropped); the
+# clock pass re-reads the order book on this cadence as the reconciliation
+# backstop whenever live trades exist. One GET per interval — far inside the
+# adapter's throttle.
+ORDER_POLL_SECS = 5.0
+
 
 class Trade:
     """Mutable per-trade record. All datetimes aware-IST; persisted as ISO."""
@@ -171,6 +177,7 @@ class OrderManager:
         self.trades: dict[str, Trade] = {}
         self._order_index: dict[str, tuple[str, str]] = {}  # order_id -> (trade_id, role)
         self._seq = 0
+        self._last_order_poll: datetime | None = None
         self.squareoff_active = False
         self.squareoff_reason: str | None = None
         # optional observer: cb(signal_token, side, exit_reason) fires when a
@@ -730,6 +737,7 @@ class OrderManager:
     def on_clock(self, now: datetime) -> None:
         """Called every engine iteration: entry-fill timeouts and square-off
         escalation are CLOCK-driven so they fire even if the feed goes quiet."""
+        self._poll_orders(now)
         for trade in list(self.trades.values()):
             if (trade.entry_order_id and not trade.entry_done
                     and trade.entry_placed_at is not None
@@ -748,6 +756,40 @@ class OrderManager:
                 self._retry_exit(trade, now)
         if self.squareoff_active:
             self.process_square_off(now)
+
+    def _poll_orders(self, now: datetime) -> None:
+        """Reconciliation backstop (REVIEW C5): broker pushes are best-effort,
+        so a dropped COMPLETE/CANCELLED/REJECTED would otherwise strand a live
+        trade forever. Replay our orders from the book through the normal
+        handlers (all idempotent), and kill any WORKING order that carries a
+        live trade's tag but is unknown to the index — the residue of an
+        ambiguous placement that landed late (duplicate-order guard)."""
+        live = [t for t in self.trades.values() if t.is_live]
+        if not live:
+            return
+        if (self._last_order_poll is not None
+                and (now - self._last_order_poll).total_seconds() < ORDER_POLL_SECS):
+            return
+        self._last_order_poll = now
+        try:
+            orders = self.broker.get_orders()
+        except Exception:
+            logger.warning("order poll failed — will retry next interval",
+                           exc_info=True)
+            return
+        live_tags = {t.trade_id for t in live}
+        for o in orders:
+            if o.order_id in self._order_index:
+                self.on_order_update(o)
+            elif o.status.is_working and o.tag in live_tags:
+                logger.critical("untracked WORKING order %s carries live tag %s "
+                                "— cancelling (late-landing duplicate?)",
+                                o.order_id, o.tag)
+                try:
+                    self.broker.cancel_order(o.order_id)
+                except Exception:
+                    logger.warning("could not cancel stray order %s",
+                                   o.order_id, exc_info=True)
 
     # ------------------------------------------------------------- square-off
 

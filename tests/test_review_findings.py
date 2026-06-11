@@ -297,3 +297,69 @@ class TestC4CrashWindows:
         assert t.exit_reason == "TARGET_HIT"
         assert t.pnl == pytest.approx((510.0 - 500.0) * 2000)
         assert om2.is_flat()
+
+
+# ---------------------------------------------------------------------------
+# C5 — Kite postbacks are best-effort: a missed COMPLETE stranded the trade
+# forever (escalation "assuming fill" never finalized; EXIT_PENDING all day).
+# The clock now polls the order book as a reconciliation backstop.
+# ---------------------------------------------------------------------------
+
+class TestC5PollBackstop:
+    def test_missed_exit_complete_is_picked_up_by_poll(self, env):
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+        om.on_tick(eq_tick(510.10))
+        exit_id = trade.exit_order_id
+
+        # the postback is LOST: the book knows, the websocket never said
+        broker.orders[exit_id].status = OrderStatus.COMPLETE
+        broker.orders[exit_id].filled_qty = 2000
+        broker.orders[exit_id].avg_fill_price = 510.0
+
+        om.on_clock(NOW + timedelta(seconds=1))
+        assert trade.state == "JOURNALED"
+        assert trade.pnl == pytest.approx((510.0 - 500.0) * 2000)
+
+    def test_missed_sl_fill_is_picked_up_by_poll(self, env):
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+        sl_id = trade.sl_order_id
+        broker.orders[sl_id].status = OrderStatus.COMPLETE
+        broker.orders[sl_id].filled_qty = 2000
+        broker.orders[sl_id].avg_fill_price = 494.9
+
+        om.on_clock(NOW + timedelta(seconds=1))
+        assert trade.state == "JOURNALED"
+        assert trade.exit_reason == "SL_HIT"
+
+    def test_stray_working_order_with_live_tag_is_cancelled(self, env):
+        """A late-landing duplicate (ambiguous placement that 'failed' but
+        reached the exchange) carries our tag but is unknown to the index —
+        the poll must kill it before it can double-fill."""
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+
+        stray = broker.place_order("RELIANCE", "NSE", Side.SELL, 2000,
+                                   OrderType.LIMIT, price=499.0,
+                                   tag=trade.trade_id)
+        om.on_clock(NOW + timedelta(seconds=1))
+        assert ("cancel", stray) in broker.ops
+        assert trade.state == "MANAGING"         # the real trade is untouched
+
+    def test_poll_is_throttled(self, env):
+        broker, _, _, om = env
+        om.handle_signal(eq_signal(), NOW)
+        om.on_clock(NOW + timedelta(seconds=1))
+        n_after_first = sum(1 for op in broker.ops if op[0] == "place")
+        calls = {"n": 0}
+        orig = broker.get_orders
+        broker.get_orders = lambda: calls.__setitem__("n", calls["n"] + 1) or orig()
+        om.on_clock(NOW + timedelta(seconds=2))   # within ORDER_POLL_SECS
+        assert calls["n"] == 0
+        om.on_clock(NOW + timedelta(seconds=7))   # past the interval
+        assert calls["n"] == 1
+        assert sum(1 for op in broker.ops if op[0] == "place") == n_after_first
