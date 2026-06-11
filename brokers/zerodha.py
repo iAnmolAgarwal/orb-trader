@@ -38,6 +38,10 @@ from pathlib import Path
 from kiteconnect import KiteConnect, KiteTicker
 from kiteconnect import exceptions as kite_ex
 from requests import exceptions as req_ex
+# KiteTicker runs on twisted's GLOBAL reactor in its own thread; the only
+# thread-safe way into it from the engine thread is reactor.callFromThread
+# (kiteconnect already depends on twisted — no new dependency).
+from twisted.internet import reactor
 
 from brokers.base import (BaseBroker, Order, OrderStatus, OrderType,
                           OrderUpdateCallback, Position, Side, Tick,
@@ -214,6 +218,7 @@ class ZerodhaBroker(BaseBroker):
         self._order_bucket = TokenBucket(rate=5.0, capacity=5.0)
         self._ticker: KiteTicker | None = None
         self._subscribed: set[int] = set()
+        self._sub_lock = threading.Lock()  # engine thread writes, ticker thread reads
         self._on_tick: TickCallback | None = None
         self._order_cb: OrderUpdateCallback | None = None
         self._known_order_ids: set[str] = set()
@@ -421,13 +426,17 @@ class ZerodhaBroker(BaseBroker):
 
     def subscribe(self, tokens: list[int], on_tick: TickCallback) -> None:
         self._on_tick = on_tick
-        new = [t for t in tokens if t not in self._subscribed]
-        self._subscribed.update(tokens)
+        with self._sub_lock:
+            new = [t for t in tokens if t not in self._subscribed]
+            self._subscribed.update(tokens)
         if self._ticker is None:
             self._start_ticker()
         elif new and self._ticker.is_connected():
-            self._ticker.subscribe(new)
-            self._ticker.set_mode(KiteTicker.MODE_FULL, new)
+            # websocket writes must happen on the reactor thread; tokens not
+            # sent here are picked up by on_connect at the next (re)connect
+            kt = self._ticker
+            reactor.callFromThread(kt.subscribe, new)
+            reactor.callFromThread(kt.set_mode, KiteTicker.MODE_FULL, new)
 
     def set_order_update_callback(self, cb: OrderUpdateCallback) -> None:
         self._order_cb = cb
@@ -446,12 +455,21 @@ class ZerodhaBroker(BaseBroker):
         kt.on_close = lambda ws, code, reason: logger.warning(
             "KiteTicker closed %s: %s", code, reason)
         self._ticker = kt
-        kt.connect(threaded=True)
+        if reactor.running:
+            # a previous ticker already started the global reactor: connect()
+            # would call connectWS from THIS (engine) thread against the live
+            # reactor — thread-unsafe in twisted. Schedule it on the reactor
+            # thread instead; connect() sees reactor.running and only wires
+            # the connection (no second reactor.run).
+            reactor.callFromThread(kt.connect, True)
+        else:
+            kt.connect(threaded=True)
         logger.info("KiteTicker started (threaded), %d tokens pending subscribe",
                     len(self._subscribed))
 
     def _ws_on_connect(self, ws, response) -> None:
-        tokens = list(self._subscribed)
+        with self._sub_lock:  # the engine thread may be adding tokens right now
+            tokens = list(self._subscribed)
         if tokens:
             ws.subscribe(tokens)
             ws.set_mode(KiteTicker.MODE_FULL, tokens)
@@ -497,11 +515,22 @@ class ZerodhaBroker(BaseBroker):
             logger.critical("NO TICKS for %.0fs in market hours — forcing "
                             "ticker reconnect", silent)
             self.last_tick_monotonic = time_mod.monotonic()  # avoid hammering
+            kt = self._ticker
             try:
-                self._ticker.close(reason="watchdog reconnect")
+                if kt.is_connected():
+                    # connected-but-silent: drop the socket ON THE REACTOR
+                    # THREAD and let the factory's own auto-reconnect re-open
+                    # and resubscribe (kiteticker resubscribes internally on
+                    # every non-first connect, and our on_connect re-sends the
+                    # full token set as well)
+                    reactor.callFromThread(kt._close, None, "watchdog reconnect")
+                else:
+                    # connection is down and its retry loop is dead/exhausted —
+                    # stop the old machinery and start a fresh connection
+                    reactor.callFromThread(kt.close, None, "watchdog restart")
+                    self._start_ticker()
             except Exception:
-                logger.exception("watchdog close failed")
-            self._start_ticker()
+                logger.exception("watchdog reconnect failed")
 
     def stop_ticker(self) -> None:
         if self._ticker is not None:

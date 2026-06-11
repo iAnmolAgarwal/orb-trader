@@ -139,3 +139,96 @@ class TestC1AmbiguousPlacement:
         assert order.order_id == "Z1"          # would poison the whole poll
 
 
+# ---------------------------------------------------------------------------
+# M4 — twisted is single-reactor: all websocket work (reconnects, mid-session
+# subscribes) must be marshalled onto the reactor thread via callFromThread.
+# ---------------------------------------------------------------------------
+
+class FakeReactor:
+    def __init__(self):
+        self.calls = []
+        self.running = True
+
+    def callFromThread(self, fn, *args, **kwargs):
+        self.calls.append((fn, args))
+        fn(*args, **kwargs)
+
+
+class FakeTicker:
+    MODE_FULL = "full"
+
+    def __init__(self, connected=True):
+        self.connected = connected
+        self.closed = []
+        self.subscribed = []
+        self.modes = []
+
+    def is_connected(self):
+        return self.connected
+
+    def _close(self, code=None, reason=None):
+        self.closed.append(("nudge", reason))
+
+    def close(self, code=None, reason=None):
+        self.closed.append(("full", reason))
+
+    def subscribe(self, tokens):
+        self.subscribed.append(tokens)
+
+    def set_mode(self, mode, tokens):
+        self.modes.append((mode, tokens))
+
+
+class TestM4TickerThreading:
+    def test_watchdog_nudges_connected_ticker_on_reactor_thread(self, monkeypatch):
+        reactor = FakeReactor()
+        monkeypatch.setattr(zmod, "reactor", reactor)
+        b = make_broker()
+        kt = FakeTicker(connected=True)
+        b._ticker = kt
+        b.last_tick_monotonic = time_mod.monotonic() - 120
+
+        now = datetime(2026, 6, 12, 11, 0, tzinfo=IST)
+        b.check_heartbeat(now)
+        assert ("nudge", "watchdog reconnect") in kt.closed
+        assert any(fn == kt._close for fn, _ in reactor.calls)
+        assert b.last_tick_monotonic is not None
+
+    def test_watchdog_restarts_dead_ticker(self, monkeypatch):
+        reactor = FakeReactor()
+        monkeypatch.setattr(zmod, "reactor", reactor)
+        b = make_broker()
+        kt = FakeTicker(connected=False)
+        b._ticker = kt
+        b.last_tick_monotonic = time_mod.monotonic() - 120
+        started = []
+        b._start_ticker = lambda: started.append(True)
+
+        b.check_heartbeat(datetime(2026, 6, 12, 11, 0, tzinfo=IST))
+        assert ("full", "watchdog restart") in kt.closed   # retries stopped
+        assert started == [True]                           # fresh connection
+
+    def test_mid_session_subscribe_goes_via_reactor(self, monkeypatch):
+        reactor = FakeReactor()
+        monkeypatch.setattr(zmod, "reactor", reactor)
+        monkeypatch.setattr(zmod.KiteTicker, "MODE_FULL", "full", raising=False)
+        b = make_broker()
+        kt = FakeTicker(connected=True)
+        b._ticker = kt
+        b._subscribed = {1, 2}
+
+        b.subscribe([2, 3], on_tick=lambda t: None)
+        assert kt.subscribed == [[3]]                      # only the new token
+        assert all(fn in (kt.subscribe, kt.set_mode) for fn, _ in reactor.calls)
+        assert b._subscribed == {1, 2, 3}
+
+    def test_no_reconnect_outside_market_hours(self, monkeypatch):
+        reactor = FakeReactor()
+        monkeypatch.setattr(zmod, "reactor", reactor)
+        b = make_broker()
+        kt = FakeTicker(connected=True)
+        b._ticker = kt
+        b.last_tick_monotonic = time_mod.monotonic() - 120
+
+        b.check_heartbeat(datetime(2026, 6, 12, 16, 0, tzinfo=IST))
+        assert kt.closed == []
