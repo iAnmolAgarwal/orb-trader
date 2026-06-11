@@ -81,6 +81,12 @@ class Trade:
         self.pending_exit_reason: str | None = None
         self.exit_attempts = 0
         self.last_exit_attempt: datetime | None = None
+        # cumulative close-side fill ledger: SL and exit orders can partially
+        # fill and then be cancelled — re-placing the FULL quantity afterwards
+        # would close more than we hold and reverse the position (REVIEW C3)
+        self.exit_filled = 0                       # qty closed across all SL/exit fills
+        self.exit_notional = 0.0                   # sum(qty * price) of those fills
+        self.exit_order_fills: dict[str, list] = {}  # order_id -> [filled_qty, notional]
         self.exit_avg = 0.0
         self.exit_time: datetime | None = None
         self.exit_reason: str | None = None
@@ -94,6 +100,11 @@ class Trade:
     @property
     def is_live(self) -> bool:
         return self.state in LIVE_STATES
+
+    @property
+    def qty_open(self) -> int:
+        """What we still hold: entry fills minus everything already closed."""
+        return self.qty_filled - self.exit_filled
 
     @property
     def entry_exec_side(self) -> Side:
@@ -296,10 +307,13 @@ class OrderManager:
             elif trade.sl_order_id is not None:
                 # partial-fill top-up: the protective qty tracks the fill
                 try:
-                    self.broker.modify_order(trade.sl_order_id, qty=trade.qty_filled)
+                    self.broker.modify_order(trade.sl_order_id, qty=trade.qty_open)
                     self._persist()
                 except Exception:
                     logger.exception("failed to grow SL qty for %s", trade.trade_id)
+            elif trade.exit_order_id is not None:
+                # already swapping to an exit: it must cover the new fills too
+                self._sync_exit_qty(trade)
         if order.status == OrderStatus.COMPLETE:
             trade.entry_done = True
             self._persist()
@@ -330,7 +344,7 @@ class OrderManager:
                 trade.cat_trigger = trigger
                 oid = self.broker.place_order(
                     sig.execution_symbol, sig.execution_exchange, Side.SELL,
-                    trade.qty_filled, OrderType.SL, price=limit,
+                    trade.qty_open, OrderType.SL, price=limit,
                     trigger_price=trigger, product="MIS", tag=trade.trade_id)
             else:
                 trigger = round_to_tick(trade.sl_level, sig.tick_size)
@@ -338,14 +352,14 @@ class OrderManager:
                 if self.settings.equity_use_slm:
                     oid = self.broker.place_order(
                         sig.execution_symbol, sig.execution_exchange, side,
-                        trade.qty_filled, OrderType.SL_M,
+                        trade.qty_open, OrderType.SL_M,
                         trigger_price=trigger, product="MIS", tag=trade.trade_id)
                 else:
                     limit = round_to_tick(trigger - offset * (1 if side is Side.SELL else -1),
                                           sig.tick_size)
                     oid = self.broker.place_order(
                         sig.execution_symbol, sig.execution_exchange, side,
-                        trade.qty_filled, OrderType.SL, price=limit,
+                        trade.qty_open, OrderType.SL, price=limit,
                         trigger_price=trigger, product="MIS", tag=trade.trade_id)
         except Exception:
             logger.critical("FAILED to place protective SL for %s — exiting the "
@@ -358,20 +372,126 @@ class OrderManager:
         self._transition(trade, "SL_PLACED")
         self._transition(trade, "MANAGING")
 
+    # ------------------------------------------------- close-side fill ledger
+
+    def _apply_close_fills(self, trade: Trade, order: Order) -> int:
+        """Fold an SL/exit order's cumulative fills into the trade's close
+        ledger; returns the newly-seen quantity. Idempotent — websocket
+        updates and order-book polls can replay the same state safely."""
+        if order.filled_qty <= 0:
+            return 0
+        prev_filled, prev_notional = trade.exit_order_fills.get(
+            order.order_id, (0, 0.0))
+        if order.filled_qty <= prev_filled:
+            return 0
+        delta = order.filled_qty - prev_filled
+        px = order.avg_fill_price
+        if px and px > 0:
+            notional = order.filled_qty * px
+        else:
+            px = self._ltp(trade.signal.execution_token,
+                           trade.entry_avg or trade.signal.entry_ref)
+            logger.critical("order %s reported fills with NO average price — "
+                            "approximating %d units at LTP %.2f for %s; verify "
+                            "against the contract note",
+                            order.order_id, delta, px, trade.trade_id)
+            notional = prev_notional + delta * px
+        trade.exit_order_fills[order.order_id] = [order.filled_qty, notional]
+        trade.exit_filled += delta
+        trade.exit_notional += notional - prev_notional
+        return delta
+
+    def _close_avg(self, trade: Trade, fallback: float) -> float:
+        """Quantity-weighted average price across every close-side fill."""
+        if trade.exit_filled > 0 and trade.exit_notional > 0:
+            return trade.exit_notional / trade.exit_filled
+        return fallback
+
+    def _sync_exit_qty(self, trade: Trade) -> None:
+        """Late fill reports (a partially-filled SL/exit that got cancelled)
+        shrink the open quantity; a working exit order sized before the report
+        must shrink with it — or it closes more than we hold and reverses the
+        position. Symmetrically, late entry fills grow it."""
+        if trade.exit_order_id is None:
+            return
+        remaining = trade.qty_open
+        try:
+            if remaining <= 0:
+                exit_id, trade.exit_order_id = trade.exit_order_id, None
+                self.broker.cancel_order(exit_id)
+            else:
+                self.broker.modify_order(trade.exit_order_id, qty=remaining)
+        except Exception:
+            logger.warning("exit qty sync raced for %s — deferring to its "
+                           "order update", trade.trade_id, exc_info=True)
+        self._persist()
+
     def _on_sl_update(self, trade: Trade, order: Order) -> None:
+        delta = self._apply_close_fills(trade, order)
+        if delta and trade.exit_order_id is not None:
+            # the SL filled inside the cancel→exit swap gap (REVIEW C3):
+            # the working exit must shrink (or go) before it overcloses
+            self._sync_exit_qty(trade)
         if order.status == OrderStatus.COMPLETE:
             reason = "CATASTROPHE" if trade.signal.kind == "INDEX_OPTION" else "SL_HIT"
-            self._finalize_exit(trade, order.avg_fill_price, order.placed_at, reason)
-        # CANCELLED is expected when we cancel it ourselves pre-exit; ignore.
+            if trade.qty_open <= 0:
+                if trade.exit_order_id is None:
+                    self._finalize_exit(trade,
+                                        self._close_avg(trade, order.avg_fill_price),
+                                        order.placed_at, reason)
+                else:
+                    # an exit order is still working (its cancel raced above) —
+                    # finalize when its terminal update lands
+                    trade.pending_exit_reason = reason
+                    self._persist()
+            else:
+                logger.critical("SL for %s filled less than the open quantity "
+                                "(%d still open) — exiting the remainder",
+                                trade.trade_id, trade.qty_open)
+                trade.sl_order_id = None
+                self._initiate_exit(trade, reason, order.placed_at)
+        # CANCELLED is expected when we cancel it ourselves pre-exit; any
+        # fills it carried were folded into the ledger above.
 
     def _on_exit_update(self, trade: Trade, order: Order) -> None:
+        delta = self._apply_close_fills(trade, order)
+        if (delta and trade.exit_order_id is not None
+                and order.order_id != trade.exit_order_id):
+            # an older (cancelled/raced) exit reported late fills — shrink the
+            # working replacement so we never close more than we hold
+            self._sync_exit_qty(trade)
+        reason = trade.pending_exit_reason or "TIME_SQUAREOFF"
         if order.status == OrderStatus.COMPLETE:
-            reason = trade.pending_exit_reason or "TIME_SQUAREOFF"
-            self._finalize_exit(trade, order.avg_fill_price, order.placed_at, reason)
+            if trade.qty_open <= 0:
+                if (trade.exit_order_id is None
+                        or order.order_id == trade.exit_order_id):
+                    self._finalize_exit(trade,
+                                        self._close_avg(trade, order.avg_fill_price),
+                                        order.placed_at, reason)
+                # else: an OLDER exit closed everything while a replacement is
+                # still working; _sync_exit_qty above cancelled it — finalize
+                # on the replacement's terminal update
+            elif order.order_id == trade.exit_order_id:
+                logger.warning("exit for %s completed below the open quantity "
+                               "(%d still open) — re-placing the remainder",
+                               trade.trade_id, trade.qty_open)
+                trade.exit_order_id = None
+                self._persist()    # clock pass / escalation re-places
         elif order.status == OrderStatus.REJECTED:
-            logger.critical("exit order REJECTED for %s — will re-attempt via "
-                            "escalation", trade.trade_id)
-            trade.exit_order_id = None
+            if order.order_id == trade.exit_order_id:
+                logger.critical("exit order REJECTED for %s — will re-attempt "
+                                "via escalation", trade.trade_id)
+                trade.exit_order_id = None
+                self._persist()
+        elif order.status == OrderStatus.CANCELLED:
+            if order.order_id == trade.exit_order_id:
+                trade.exit_order_id = None
+            if (trade.state == "EXIT_PENDING" and trade.exit_order_id is None
+                    and trade.qty_open <= 0 and trade.exit_filled > 0):
+                self._finalize_exit(trade, self._close_avg(trade, 0.0),
+                                    order.placed_at, reason)
+            else:
+                self._persist()
 
     # ------------------------------------------------------------- tick path
 
@@ -453,26 +573,35 @@ class OrderManager:
             return
         sig = trade.signal
         if trade.sl_order_id is not None:
+            # clear BEFORE the call: a synchronous CANCELLED callback (paper
+            # broker) must not look like an EXTERNAL cancel of our protection
+            sl_id, trade.sl_order_id = trade.sl_order_id, None
             try:
-                self.broker.cancel_order(trade.sl_order_id)
+                self.broker.cancel_order(sl_id)
             except Exception:
                 # race: the SL may have just filled — its update will finalize
+                trade.sl_order_id = sl_id
                 logger.warning("SL cancel raced for %s; deferring to its update",
                                trade.trade_id)
                 return
-            trade.sl_order_id = None
         if trade.entry_order_id and not trade.entry_done:
             try:
                 self.broker.cancel_order(trade.entry_order_id)
             except Exception:
                 logger.warning("entry-remainder cancel raced for %s", trade.trade_id)
             trade.entry_done = True
+            if trade.state in TERMINAL_STATES:
+                return  # a synchronous cancel callback already settled the trade
         if trade.qty_filled == 0:
             self.risk.refund_unfilled(SizedOrderPlan(
                 signal=sig, qty=trade.qty_planned, lots=trade.lots,
                 est_margin=trade.est_margin, risk_amount=trade.risk_amount))
             self._transition(trade, "ABORTED")
             self._notify_closed(trade, "ABORTED")
+            return
+        if trade.qty_open <= 0:
+            # everything already closed by earlier SL/exit fills
+            self._finalize_exit(trade, self._close_avg(trade, 0.0), now, reason)
             return
         fallback = (sig.option_premium_est if sig.kind == "INDEX_OPTION"
                     else sig.entry_ref)
@@ -481,7 +610,7 @@ class OrderManager:
         try:
             oid = self.broker.place_order(
                 sig.execution_symbol, sig.execution_exchange,
-                trade.exit_exec_side, trade.qty_filled, OrderType.LIMIT,
+                trade.exit_exec_side, trade.qty_open, OrderType.LIMIT,
                 price=price, product="MIS", tag=trade.trade_id)
         except Exception:
             logger.critical("exit placement FAILED for %s — escalation will retry",
@@ -499,6 +628,8 @@ class OrderManager:
 
     def _finalize_exit(self, trade: Trade, exit_avg: float, ts: datetime | None,
                        reason: str) -> None:
+        if trade.state not in LIVE_STATES:
+            return  # already finalized via another update path — never double-book
         trade.exit_avg = exit_avg
         trade.exit_time = ts
         trade.exit_reason = reason
@@ -626,6 +757,11 @@ class OrderManager:
 
     def _retry_exit(self, trade: Trade, now: datetime) -> None:
         sig = trade.signal
+        if trade.qty_open <= 0:
+            if trade.exit_filled > 0:
+                self._finalize_exit(trade, self._close_avg(trade, 0.0), now,
+                                    trade.pending_exit_reason or "TIME_SQUAREOFF")
+            return
         fallback = (sig.option_premium_est if sig.kind == "INDEX_OPTION"
                     else sig.entry_ref)
         price = self._marketable_price(sig.execution_token, trade.exit_exec_side,
@@ -634,7 +770,7 @@ class OrderManager:
         try:
             oid = self.broker.place_order(
                 sig.execution_symbol, sig.execution_exchange,
-                trade.exit_exec_side, trade.qty_filled, OrderType.LIMIT,
+                trade.exit_exec_side, trade.qty_open, OrderType.LIMIT,
                 price=price, product="MIS", tag=trade.trade_id)
         except Exception:
             logger.critical("escalated exit placement failed for %s",

@@ -1,0 +1,130 @@
+"""Regression tests for the adversarial money-path review (see REVIEW.md).
+
+Each test class maps to one finding ID and reproduces the exact scenario the
+finding describes before asserting the fixed behavior.
+"""
+
+from datetime import timedelta
+
+import pytest
+
+from brokers.base import OrderStatus, OrderType, Side
+from config import Settings
+from journal import TradeJournal
+from order_manager import OrderManager
+from risk_manager import RiskManager
+from tests.test_order_manager import (EQ_TOKEN, FUT_TOKEN, NOW, OPT_TOKEN,
+                                      TODAY, MockBroker, candle, eq_signal,
+                                      eq_tick, fut_tick, opt_signal)
+
+
+@pytest.fixture
+def env(tmp_path):
+    broker = MockBroker()
+    broker.ltp = {EQ_TOKEN: 500.0, FUT_TOKEN: 22_000.0, OPT_TOKEN: 100.0}
+    risk = RiskManager(Settings(), capital=1_000_000.0, today=TODAY,
+                       state_dir=tmp_path)
+    journal = TradeJournal(tmp_path / "journal.csv")
+    om = OrderManager(Settings(), broker, risk, journal, today=TODAY,
+                      state_dir=tmp_path)
+    broker.set_order_update_callback(om.on_order_update)
+    return broker, risk, journal, om
+
+
+# ---------------------------------------------------------------------------
+# C3 — partially-filled SL/exit orders cancelled mid-swap must shrink the
+# remaining exit quantity, never re-place the full size (reverse-position bug)
+# ---------------------------------------------------------------------------
+
+class TestC3QuantityDrift:
+    def test_sl_partial_fill_inside_target_swap_shrinks_exit(self, env):
+        """Option cat-stop (stop-limit) partially fills; the target swap
+        cancels it; the already-placed exit must shrink to the remainder."""
+        broker, _, _, om = env
+        trade = om.handle_signal(opt_signal(), NOW)        # 5 lots * 75 = 375
+        broker.fill(trade.entry_order_id, 100.0)
+        cat_id = trade.sl_order_id
+
+        broker.ltp[OPT_TOKEN] = 80.0
+        om.on_tick(fut_tick(22_100.0))                     # target on futures
+        exit_op = broker.places()[2]
+        exit_id = exit_op[1]
+        assert exit_op[3] == 375                           # placed before the report
+
+        # the cancel "succeeded", but 100 had already filled at the exchange
+        broker.emit(cat_id, status=OrderStatus.CANCELLED, filled_qty=100, avg=60.0)
+        assert trade.qty_open == 275
+        assert ("modify", exit_id, None, None, 275) in broker.ops
+        assert broker.orders[exit_id].qty == 275
+
+        broker.fill(exit_id, 80.0)                         # fills the remainder
+        assert trade.state == "JOURNALED"
+        blended = (100 * 60.0 + 275 * 80.0) / 375
+        assert trade.exit_avg == pytest.approx(blended)
+        assert trade.pnl == pytest.approx((blended - 100.0) * 375)
+
+    def test_escalation_replaces_only_the_remainder(self, env):
+        """Square-off escalation cancels a partially-filled exit; the re-placed
+        exit must cover only what is still open (was: full qty -> oversell)."""
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+
+        t0 = NOW.replace(hour=15, minute=15, second=0)
+        om.start_square_off("TIME_SQUAREOFF", t0)
+        exit1 = broker.places()[2][1]
+
+        om.on_clock(t0 + timedelta(seconds=21))            # escalation kicks in
+        exit2 = broker.places()[3][1]
+        # the cancelled exit then reports it had partially filled
+        broker.emit(exit1, status=OrderStatus.CANCELLED, filled_qty=500, avg=499.0)
+        assert trade.qty_open == 1500
+        assert broker.orders[exit2].qty == 1500
+
+        broker.fill(exit2, 499.0)
+        assert trade.state == "JOURNALED"
+        assert trade.pnl == pytest.approx((499.0 - 500.0) * 2000)
+        assert trade.exit_filled == 2000
+
+    def test_sl_fill_during_swap_gap_cancels_working_exit(self, env):
+        """Target swap raced: the SL filled the WHOLE position before the
+        cancel landed. The working exit must be cancelled, not left to flip
+        the position, and the trade finalizes as a stop, not a target."""
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        broker.fill(trade.entry_order_id, 500.0)
+        sl_id = trade.sl_order_id
+
+        om.on_tick(eq_tick(510.10))                        # target -> swap starts
+        exit_id = broker.places()[2][1]
+        # SL reports COMPLETE for the full position (filled inside the gap)
+        broker.emit(sl_id, status=OrderStatus.COMPLETE, filled_qty=2000, avg=495.0)
+        assert ("cancel", exit_id) in broker.ops
+        assert trade.state == "JOURNALED"
+        assert trade.exit_reason == "SL_HIT"
+        assert trade.pnl == pytest.approx((495.0 - 500.0) * 2000)
+        # exactly one round trip recorded — no double finalize
+        assert om.eod_summary()["trades"] == 1
+
+    def test_entry_topup_while_exiting_grows_exit_order(self, env):
+        """Late entry fills arriving after the exit was placed must grow the
+        exit order so the whole position is closed."""
+        broker, _, _, om = env
+        trade = om.handle_signal(eq_signal(), NOW)
+        entry_id = trade.entry_order_id
+        broker.emit(entry_id, status=OrderStatus.OPEN, filled_qty=800, avg=500.0)
+        sl_id = trade.sl_order_id
+
+        om.on_tick(eq_tick(510.10))                        # target with 800 filled
+        exit_id = broker.places()[2][1]
+        assert broker.orders[exit_id].qty == 800
+        # remainder cancel raced: another 400 shares filled before it landed
+        broker.emit(entry_id, status=OrderStatus.CANCELLED, filled_qty=1200,
+                    avg=500.0)
+        assert trade.qty_filled == 1200
+        assert broker.orders[exit_id].qty == 1200
+
+        broker.fill(exit_id, 510.0)
+        assert trade.state == "JOURNALED"
+        assert trade.pnl == pytest.approx((510.0 - 500.0) * 1200)
+        assert sl_id  # silence unused warning; SL was cancelled by the swap
