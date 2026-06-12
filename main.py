@@ -77,6 +77,7 @@ class TradingEngine:
         self._is_paper = isinstance(broker, PaperBroker)
         risk.on_kill = self._on_kill
         om.on_trade_closed = strategy.on_trade_closed
+        om.on_trade_adopted = strategy.mark_side_taken
         if self._is_paper:
             # paper fills happen synchronously on the engine thread
             broker.set_order_update_callback(om.on_order_update)
@@ -282,7 +283,8 @@ def build_engine(settings, broker, store: InstrumentStore | None, today,
             logger.warning("ltp lookup failed for %s", token, exc_info=True)
             return None
 
-    strat = Strategy(settings, dh, store, sink, ltp_lookup=ltp_lookup, today=today)
+    strat = Strategy(settings, dh, store, sink, ltp_lookup=ltp_lookup,
+                     today=today, state_dir=state_dir or STATE_DIR)
     dh.add_on_candle_close(strat.on_candle_close)
     dh.add_on_candle_close(om.on_candle_close)
     engine = TradingEngine(settings, broker, dh, strat, risk, om, clock)

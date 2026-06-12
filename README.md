@@ -55,7 +55,9 @@ Design guarantees (each enforced structurally and/or by tests):
   option, protected by a resting premium catastrophe stop (40% default).
 - **Crash safety**: every trade transition persists to `state/`; startup
   reconciles broker orders/positions by tag, re-places missing SLs, and
-  flattens tagged orphans loudly.
+  flattens tagged orphans loudly. The strategy's per-side daily limits persist
+  too (date-scoped ledger, atomic writes), and reconciliation marks adopted
+  sides taken — a mid-day restart can never grant an extra same-side entry.
 - **All datetimes are aware IST**; naive datetimes raise immediately.
 - **Kill switch**: realized PnL ≤ −3% of the day's capital → cancel all,
   square off, lockout file, exit. Same-day restarts refuse to trade.
@@ -87,7 +89,7 @@ Design guarantees (each enforced structurally and/or by tests):
 python3.13 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # fill in KITE_API_KEY / KITE_API_SECRET
-pytest -q                     # 113 tests must be green
+pytest -q                     # 163 tests must be green
 ```
 
 ## Morning Runbook (every trading day)
@@ -124,6 +126,11 @@ python scripts/replay.py run /tmp/normal.jsonl
   start detects the dead owner and reclaims it, logging a `stale lockfile …
   reclaiming` warning. Replay runs (`--replay` / `scripts/replay.py`) are
   state-isolated by design and run fine alongside a live session.
+- **Mid-day restart**: reconciliation re-adopts live trades from `state/`, and
+  the strategy's per-side daily limits reload from
+  `state/strategy_ledger_YYYYMMDD.json` — an instrument that already traded a
+  side today stays blocked on that side. The ledger applies only to its own
+  trading date; the next day starts clean automatically.
 
 ## Go-Live Checklist
 
@@ -178,7 +185,9 @@ code comments at the point of use:
    for options).
 10. **VWAP and RSI after a midday restart** rebuild from live data only
     (VWAP from restart, RSI re-seeded from history if the paid historical
-    API is available, else suppressed) — a documented degradation.
+    API is available, else suppressed) — a documented degradation. The
+    per-side daily trade limits, by contrast, persist in `state/` and
+    survive restarts intact.
 11. **`exit_time`/`entry_time` in paper mode** use the simulator's order
     placement tick timestamp (fills land on the following tick).
 12. **Holiday calendar seed is a PLACEHOLDER** (fixed national dates only).
@@ -213,9 +222,10 @@ live trading.
 
 ## Test suite
 
-`pytest -q` → **113 tests**: indicators (hand-computed Wilder RSI/VWAP),
+`pytest -q` → **163 tests**: indicators (hand-computed Wilder RSI/VWAP),
 candle construction, position sizing, kill switch, strategy rules
 (anti-lookahead proven against the real pipeline), order lifecycle (OCO
 ordering, trailing monotonicity, partial fills, square-off escalation,
-reconciliation), time-rule boundaries under freezegun, architecture
-isolation, and two full-session replay integration scenarios.
+reconciliation), the single-instance PID lockfile, per-side ledger
+persistence across restarts, time-rule boundaries under freezegun,
+architecture isolation, and two full-session replay integration scenarios.

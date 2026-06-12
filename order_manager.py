@@ -184,6 +184,10 @@ class OrderManager:
         # trade leaves the live set (JOURNALED or ABORTED) — the strategy uses
         # it for per-side daily limits and re-entry accounting
         self.on_trade_closed = None
+        # optional observer: cb(signal_token, side) fires during reconciliation
+        # for every restored trade that consumed an entry today — the strategy
+        # marks the side taken so a restart can't grant a duplicate (REVIEW N2)
+        self.on_trade_adopted = None
 
     def _notify_closed(self, trade: Trade, reason: str) -> None:
         if self.on_trade_closed is not None:
@@ -192,6 +196,15 @@ class OrderManager:
                                      trade.signal.side, reason)
             except Exception:
                 logger.exception("trade-closed callback failed for %s",
+                                 trade.trade_id)
+
+    def _notify_adopted(self, trade: Trade) -> None:
+        if self.on_trade_adopted is not None:
+            try:
+                self.on_trade_adopted(trade.signal.signal_token,
+                                      trade.signal.side)
+            except Exception:
+                logger.exception("trade-adopted callback failed for %s",
                                  trade.trade_id)
 
     # ------------------------------------------------------------------ utils
@@ -941,6 +954,14 @@ class OrderManager:
             except (OSError, json.JSONDecodeError, KeyError, TypeError):
                 logger.critical("state file %s unreadable — orphan handling only",
                                 path, exc_info=True)
+
+        # restored trades prove which sides traded today — surface them BEFORE
+        # the book replay below (which may close them) so the strategy's
+        # per-side ledger blocks duplicate same-side entries even when its own
+        # ledger file was lost or corrupted (REVIEW N2)
+        for trade in self.trades.values():
+            if trade.state != "ABORTED":
+                self._notify_adopted(trade)
 
         try:
             orders = self.broker.get_orders()

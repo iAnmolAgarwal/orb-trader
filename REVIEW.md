@@ -231,11 +231,17 @@ lock-guarded on both threads.
   deletes a lock owned by another live process. Replays stay exempt — they are
   state-isolated by design (fresh temp state dir, sim clock, no broker orders).
   Regression: `tests/test_pidlock.py`.
-- **N2 — Strategy ledger desync on adopted trades** (`strategy.py`, out of scope).
-  After a restart the strategy's per-side ledgers are empty while the OrderManager
-  adopts live trades; when an adopted trade closes, `on_trade_closed` can leave
-  `taken == 0`, permitting one extra same-side entry that day. `has_live_trade()`
-  still prevents *concurrent* duplicates. Accept for paper; revisit before live.
+- **N2 — Strategy ledger desync on adopted trades** (`strategy.py`). After a
+  restart the strategy's per-side ledgers were empty while the OrderManager
+  adopted live trades, permitting one extra same-side entry that day.
+  **RESOLVED**: the per-side ledgers persist to a date-scoped
+  `state/strategy_ledger_YYYYMMDD.json` on every mutation (atomic temp file +
+  rename) and reload on startup; a new trading date starts clean. Belt and
+  braces, reconciliation fires `on_trade_adopted` for every restored
+  non-ABORTED trade and the strategy marks that instrument+side taken
+  (conservative floor — never decrements, never grants a re-entry), so even a
+  missing or corrupt ledger file can only block entries, never permit a
+  duplicate. Regression: `tests/test_strategy_ledger.py`.
 - **N3 — Reconcile flat-finalize price guess for options** uses `cat_trigger` and
   falls back to `sl_level` (underlying terms) if `cat_trigger` was never set —
   distorting journal/kill-switch numbers in that corner. After C4's replay the real
@@ -320,5 +326,7 @@ lock-guarded on both threads.
 5. **Order-poll cadence (5s)** is a deliberate latency/budget trade-off (3/s general
    bucket shared with LTP lookups). If paper shows stale-update gaps mattering (e.g.,
    SL fills detected only by poll), lower `ORDER_POLL_SECS` before raising order rate.
-6. **N1/N2** above (double-start, strategy ledger after restart) are operational
-   risks left open by design — keep them in the morning runbook.
+6. **N1/N2** above (double-start, strategy ledger after restart) are fixed —
+   the PID lockfile (`pidlock.py`, exit code 4) and the persisted per-side
+   ledger (`strategy.py`) closed both former runbook footguns; see the
+   resolved entries under Minor.

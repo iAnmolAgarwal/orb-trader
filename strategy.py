@@ -11,10 +11,13 @@ tests/test_indicators.py and is seedable from a previous session's candles
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
+from pathlib import Path
 from typing import Callable
 
 from brokers.base import round_to_tick
@@ -138,6 +141,16 @@ class _SideLedger:
             return True
         return allow_reentry and self.taken == 1 and self.last_was_stop
 
+    def to_dict(self) -> dict:
+        return {"taken": self.taken, "last_was_stop": self.last_was_stop}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "_SideLedger":
+        ledger = cls()
+        ledger.taken = int(d.get("taken", 0))
+        ledger.last_was_stop = bool(d.get("last_was_stop", False))
+        return ledger
+
 
 class TrackedInstrument:
     def __init__(self, token: int, symbol: str, kind: str, rsi_length: int,
@@ -182,20 +195,29 @@ class Strategy:
     def __init__(self, settings, data_handler, instrument_store,
                  signal_sink: Callable[[Signal, datetime], object | None],
                  ltp_lookup: Callable[[int], float | None] | None = None,
-                 today: date | None = None) -> None:
+                 today: date | None = None,
+                 state_dir: Path | None = None) -> None:
         self.settings = settings
         self.dh = data_handler
         self.store = instrument_store
         self.sink = signal_sink
         self.ltp_lookup = ltp_lookup or (lambda token: None)
         self.today = today
+        # state_dir=None disables ledger persistence (unit-test mode);
+        # build_engine always passes a real directory (REVIEW N2)
+        self.state_dir = Path(state_dir) if state_dir is not None else None
         self._tracked: dict[int, TrackedInstrument] = {}
+        # token -> sides restored from disk or marked by reconciliation
+        # before the instrument is tracked; applied in track_*()
+        self._pending_sides: dict[int, dict[str, _SideLedger]] = {}
+        self._load_ledgers()
 
     # -- wiring ---------------------------------------------------------------
 
     def track_equity(self, meta) -> TrackedInstrument:
         t = TrackedInstrument(meta.token, meta.symbol, "EQUITY",
                               self.settings.rsi_length)
+        self._restore_sides(t)
         self._tracked[meta.token] = t
         return t
 
@@ -203,8 +225,16 @@ class Strategy:
         """Signal instrument = current-month futures; execution = ATM option."""
         t = TrackedInstrument(fut_meta.token, fut_meta.symbol, "INDEX_OPTION",
                               self.settings.rsi_length, underlying=underlying)
+        self._restore_sides(t)
         self._tracked[fut_meta.token] = t
         return t
+
+    def _restore_sides(self, t: TrackedInstrument) -> None:
+        saved = self._pending_sides.pop(t.token, None)
+        if saved:
+            t.sides.update(saved)
+            logger.info("%s: per-side ledger restored: %s", t.symbol,
+                        {s: led.to_dict() for s, led in t.sides.items()})
 
     def tracked_tokens(self) -> list[int]:
         return list(self._tracked)
@@ -225,6 +255,9 @@ class Strategy:
     # -- trade lifecycle feedback ----------------------------------------------
 
     def on_trade_closed(self, signal_token: int, side: str, exit_reason: str) -> None:
+        # a close for a not-yet-tracked token (adopted trade finalized during
+        # reconciliation) is ignored: the side stays marked taken with
+        # last_was_stop=False — re-entry stays blocked, the conservative default
         t = self._tracked.get(signal_token)
         if t is None:
             return
@@ -237,7 +270,23 @@ class Strategy:
             ledger.taken = max(0, ledger.taken - 1)
         else:
             ledger.last_was_stop = exit_reason in ("SL_HIT", "CATASTROPHE")
+        self._persist_ledgers()
         self._refresh_done_state(t)
+
+    def mark_side_taken(self, signal_token: int, side: str) -> None:
+        """Reconciliation hook (REVIEW N2): a restored/adopted trade proves this
+        instrument+side already traded today. Conservative floor — never
+        decrements a count and never grants a re-entry — so a missing or
+        corrupt ledger file can only block entries, not permit duplicates."""
+        sides = (self._tracked[signal_token].sides
+                 if signal_token in self._tracked
+                 else self._pending_sides.setdefault(
+                     signal_token, {"LONG": _SideLedger(), "SHORT": _SideLedger()}))
+        ledger = sides.get(side)
+        if ledger is None or ledger.taken > 0:
+            return
+        ledger.taken = 1
+        self._persist_ledgers()
 
     def _refresh_done_state(self, t: TrackedInstrument) -> None:
         if t.state == "DONE_DAY" or t.in_position:
@@ -330,6 +379,7 @@ class Strategy:
             t.in_position = True
             t.state = "IN_POSITION"
             t.sides[side].taken += 1
+            self._persist_ledgers()
 
     def _rsi_ok(self, t: TrackedInstrument, rsi: float | None, side: str) -> bool:
         if rsi is None:
@@ -383,3 +433,57 @@ class Strategy:
                       execution_token=opt.token, lot_size=opt.lot_size,
                       tick_size=opt.tick_size, option_premium_est=premium,
                       underlying=t.underlying)
+
+    # -- per-side ledger persistence (REVIEW N2) --------------------------------
+    # The daily one-trade-per-side limits live only in this process; without a
+    # durable copy a mid-day restart would grant an extra same-side entry. Every
+    # mutation flushes atomically; the file is scoped to the trading date.
+
+    def _ledger_path(self) -> Path | None:
+        if self.state_dir is None:
+            return None
+        d = self.today or date.today()
+        return self.state_dir / f"strategy_ledger_{d.strftime('%Y%m%d')}.json"
+
+    def _load_ledgers(self) -> None:
+        path = self._ledger_path()
+        if path is None or not path.exists():
+            return
+        try:
+            payload = json.loads(path.read_text())
+            expected = (self.today or date.today()).isoformat()
+            if payload.get("date") != expected:
+                logger.warning("side ledger %s is dated %s, not %s — ignoring",
+                               path, payload.get("date"), expected)
+                return
+            for token, sides in payload["sides"].items():
+                self._pending_sides[int(token)] = {
+                    side: _SideLedger.from_dict(d)
+                    for side, d in sides.items() if side in ("LONG", "SHORT")}
+            logger.info("restored per-side ledgers for %d instruments from %s",
+                        len(self._pending_sides), path)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            # degrade, never crash: reconciliation marks adopted sides taken,
+            # so a lost ledger can only block entries, not permit duplicates
+            logger.warning("side ledger %s unreadable — starting from the "
+                           "reconciled trades only", path, exc_info=True)
+
+    def _persist_ledgers(self) -> None:
+        path = self._ledger_path()
+        if path is None:
+            return
+        sides = {t.token: {s: led.to_dict() for s, led in t.sides.items()}
+                 for t in self._tracked.values()}
+        for token, pending in self._pending_sides.items():
+            sides.setdefault(token,
+                             {s: led.to_dict() for s, led in pending.items()})
+        payload = {"date": (self.today or date.today()).isoformat(),
+                   "sides": sides}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(payload, indent=1))
+            os.replace(tmp, path)
+        except OSError:
+            logger.exception("side-ledger persistence FAILED — restart "
+                             "protection degraded")
