@@ -91,7 +91,7 @@ Design guarantees (each enforced structurally and/or by tests):
 python3.13 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # fill in KITE_API_KEY / KITE_API_SECRET
-pytest -q                     # 168 tests must be green
+pytest -q                     # 169 tests must be green
 ```
 
 ## Morning Runbook (every trading day)
@@ -107,6 +107,12 @@ pytest -q                     # 168 tests must be green
    `logs/trade_journal.csv`. The bot stops entries at 14:45, squares off at
    15:15 (escalating until flat, alerts from 15:18), writes the EOD report,
    and exits by 15:20.
+
+> **Calendar upkeep**: NSE declares ad-hoc trading holidays mid-year (the
+> 2026-01-15 municipal-election entry was one) — re-check the official NSE
+> holiday page monthly and update `data/nse_holidays.csv`. The Sunday Muhurat
+> session (2026-11-08) is intentionally never traded by this bot; the weekend
+> gate excludes it structurally.
 
 Offline dry-run without any credentials:
 
@@ -192,9 +198,10 @@ code comments at the point of use:
     survive restarts intact.
 11. **`exit_time`/`entry_time` in paper mode** use the simulator's order
     placement tick timestamp (fills land on the following tick).
-12. **Holiday calendar seed is a PLACEHOLDER** (fixed national dates only).
-    Verify against the official NSE list before relying on it; the bot warns
-    when the file holds no future dates.
+12. **Holiday calendar ships with the verified official NSE 2026 list**
+    (operator-checked against the published calendar). NSE adds ad-hoc
+    holidays mid-year — re-check monthly (see the runbook note); the bot
+    warns when the file holds no future dates.
 
 ## Compliance Notes
 
@@ -224,7 +231,7 @@ live trading.
 
 ## Test suite
 
-`pytest -q` → **168 tests**: indicators (hand-computed Wilder RSI/VWAP),
+`pytest -q` → **169 tests**: indicators (hand-computed Wilder RSI/VWAP),
 candle construction, position sizing, kill switch, strategy rules
 (anti-lookahead proven against the real pipeline), order lifecycle (OCO
 ordering, trailing monotonicity, partial fills, square-off escalation,

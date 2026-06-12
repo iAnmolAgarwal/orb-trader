@@ -163,3 +163,11 @@ def test_missing_calendar_tolerated(tmp_path):
     cal = MarketCalendar(tmp_path / "nope.csv")
     ok, _ = cal.check(datetime(2026, 6, 12, tzinfo=IST).date())
     assert ok
+
+
+def test_shipped_holiday_csv_parses_and_is_current():
+    cal = MarketCalendar()              # the real data/nse_holidays.csv
+    assert cal.holidays, "shipped calendar parsed to nothing"
+    # at least one trading holiday on/after the suite's anchor date — the
+    # startup staleness warning must never fire for the shipped file
+    assert not cal.looks_stale(datetime(2026, 6, 12, tzinfo=IST).date())
