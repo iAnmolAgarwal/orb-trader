@@ -53,9 +53,11 @@ Design guarantees (each enforced structurally and/or by tests):
 - **Index options**: signals/levels/trailing live on current-month **futures**
   (index spot has no volume → no VWAP); execution is the nearest-expiry ATM
   option, protected by a resting premium catastrophe stop (40% default).
-- **Crash safety**: every trade transition persists to `state/`; startup
-  reconciles broker orders/positions by tag, re-places missing SLs, and
-  flattens tagged orphans loudly. The strategy's per-side daily limits persist
+- **Crash safety**: every trade transition persists atomically to `state/`
+  (temp file + fsync + rename — a death mid-write can't destroy the file);
+  startup reconciles broker orders/positions by tag, re-places missing SLs,
+  and flattens tagged orphans loudly. A corrupt state file degrades to the
+  broker order-book reconciliation pass, never a crash. The strategy's per-side daily limits persist
   too (date-scoped ledger, atomic writes), and reconciliation marks adopted
   sides taken — a mid-day restart can never grant an extra same-side entry.
 - **All datetimes are aware IST**; naive datetimes raise immediately.
@@ -89,7 +91,7 @@ Design guarantees (each enforced structurally and/or by tests):
 python3.13 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # fill in KITE_API_KEY / KITE_API_SECRET
-pytest -q                     # 163 tests must be green
+pytest -q                     # 168 tests must be green
 ```
 
 ## Morning Runbook (every trading day)
@@ -222,10 +224,11 @@ live trading.
 
 ## Test suite
 
-`pytest -q` → **163 tests**: indicators (hand-computed Wilder RSI/VWAP),
+`pytest -q` → **168 tests**: indicators (hand-computed Wilder RSI/VWAP),
 candle construction, position sizing, kill switch, strategy rules
 (anti-lookahead proven against the real pipeline), order lifecycle (OCO
 ordering, trailing monotonicity, partial fills, square-off escalation,
 reconciliation), the single-instance PID lockfile, per-side ledger
-persistence across restarts, time-rule boundaries under freezegun,
-architecture isolation, and two full-session replay integration scenarios.
+persistence across restarts, atomic trade-state writes with corrupt-file
+fallback, time-rule boundaries under freezegun, architecture isolation,
+and two full-session replay integration scenarios.

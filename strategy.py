@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -21,7 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from brokers.base import round_to_tick
-from config import entries_allowed, in_orb_window
+from config import atomic_write_json, entries_allowed, in_orb_window
 
 logger = logging.getLogger("orb.strategy")
 
@@ -481,9 +480,7 @@ class Strategy:
                    "sides": sides}
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(json.dumps(payload, indent=1))
-            os.replace(tmp, path)
+            atomic_write_json(path, payload)
         except OSError:
             logger.exception("side-ledger persistence FAILED — restart "
                              "protection degraded")

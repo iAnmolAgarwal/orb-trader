@@ -44,7 +44,8 @@ from datetime import date, datetime
 from pathlib import Path
 
 from brokers.base import BaseBroker, Order, OrderStatus, OrderType, Side, Tick, round_to_tick
-from config import STATE_DIR, square_off_alert_due, tag_prefix as make_tag_prefix
+from config import (STATE_DIR, atomic_write_json, square_off_alert_due,
+                    tag_prefix as make_tag_prefix)
 from data_handler import Candle
 from journal import TradeJournal
 from risk_manager import Rejection, RiskManager, SizedOrderPlan
@@ -927,7 +928,7 @@ class OrderManager:
                 "trades": {tid: t.to_dict() for tid, t in self.trades.items()},
                 "order_index": {k: list(v) for k, v in self._order_index.items()},
             }
-            self._state_path().write_text(json.dumps(payload, indent=1))
+            atomic_write_json(self._state_path(), payload)
         except OSError:
             logger.exception("state persistence FAILED — crash recovery degraded")
 
@@ -951,9 +952,17 @@ class OrderManager:
                                      payload.get("order_index", {}).items()}
                 logger.info("restored %d persisted trades from %s",
                             len(self.trades), path)
-            except (OSError, json.JSONDecodeError, KeyError, TypeError):
-                logger.critical("state file %s unreadable — orphan handling only",
+            except Exception:
+                # never crash, never skip reconciliation: discard any partial
+                # load and fall back to the broker order-book pass below (C4
+                # replay finds nothing to replay; tagged positions/orders are
+                # handled as orphans/strays)
+                logger.critical("state file %s unreadable — discarding partial "
+                                "load, falling back to broker order-book "
+                                "reconciliation (orphan handling only)",
                                 path, exc_info=True)
+                self.trades.clear()
+                self._order_index = {}
 
         # restored trades prove which sides traded today — surface them BEFORE
         # the book replay below (which may close them) so the strategy's

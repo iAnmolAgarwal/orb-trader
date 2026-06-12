@@ -10,6 +10,7 @@ this codebase is a bug by definition (spec §0.6).
 from __future__ import annotations
 
 import csv
+import json
 import logging
 import os
 from dataclasses import dataclass, fields
@@ -275,6 +276,19 @@ class Settings:
 def ensure_runtime_dirs() -> None:
     for d in (STATE_DIR, LOGS_DIR, DATA_DIR):
         d.mkdir(parents=True, exist_ok=True)
+
+
+def atomic_write_json(path: Path, payload: dict, indent: int = 1) -> None:
+    """Crash-safe JSON write shared by the state files (REVIEW N2/N6): the
+    full payload goes to a temp file in the SAME directory (os.replace is
+    atomic only within one filesystem), is flushed + fsync'd, then replaces
+    the target — a process death mid-write leaves the previous file intact."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=indent)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------------------

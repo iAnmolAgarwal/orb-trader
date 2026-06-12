@@ -253,6 +253,18 @@ lock-guarded on both threads.
 - **N5 — Journal loses `sl_order_id` on the target path** (cleared during the swap;
   the journal row records empty). Audit-trail cosmetics; the order id remains in the
   state file's `exit_order_fills`/logs. Accept.
+- **N6 — `OrderManager._persist` wrote the state file non-atomically** (follow-up
+  found while fixing N2: the strategy ledger got the atomic pattern, the trade
+  state did not). A process death mid-`write_text` could truncate
+  `state/trades_YYYYMMDD.json` — destroying the very state crash recovery
+  depends on — and a garbled-but-parseable file crashed startup out of
+  `Trade.from_dict` (`ValueError` escaped the loader's except tuple).
+  **RESOLVED**: both state files now write through `config.atomic_write_json`
+  (full payload to a temp file in the same directory, flush + `os.fsync`,
+  `os.replace`), and the loader catches everything, discards any partial load,
+  and falls back to broker order-book reconciliation (C4 replay + orphan/stray
+  handling) with a critical log — never crashes, never skips reconciliation.
+  Regression: `tests/test_state_persistence.py`.
 - **N6 — `_norm_order` brittleness** — fixed as part of C1/C5 (unknown `order_type`
   normalizes to MARKET with a warning instead of raising and poisoning the fetch).
 - **N7 — Watchdog with a dead token** (mid-session token invalidation) re-creates a
