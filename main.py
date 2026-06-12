@@ -10,7 +10,7 @@ and runs a clock pass every iteration, so time-based actions (entry cutoff,
 15:15 square-off, EOD) fire even when the feed is silent.
 
 Exit codes: 0 clean EOD · 1 crash/safe-state · 2 kill-switch · 3 refused to
-start (lockout/holiday/config).
+start (lockout/holiday/config) · 4 another session holds state/orb_trader.pid.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from config import (CONNECT_TIME, IST, STATE_DIR, MarketCalendar, Settings,
 from data_handler import DataHandler, InstrumentStore
 from journal import TradeJournal, setup_logging
 from order_manager import OrderManager
+from pidlock import AlreadyRunningError, PidLock
 from risk_manager import RiskManager, check_lockout
 from strategy import Strategy
 
@@ -379,52 +380,67 @@ def main(argv=None) -> int:
         from scripts.replay import run_replay_file
         return run_replay_file(settings, args.replay)
 
-    today = datetime.now(IST).date()
-    calendar = MarketCalendar()
-    ok, reason = calendar.check(today)
-    if not ok:
-        logger.critical("not a trading day: %s — exiting", reason)
-        return 3
-    lock = check_lockout(today)
-    if lock is not None:
-        logger.critical("KILL-SWITCH LOCKOUT active: %s — refusing to trade "
-                        "until the next calendar date", lock)
-        return 3
-
-    store = load_instrument_store()
-    if store is None:
-        logger.critical("no instrument dump in state/ — run "
-                        "`python scripts/fetch_instruments.py` first "
-                        "(needs Kite credentials)")
-        return 3
-
-    # broker: live -> Zerodha; paper -> PaperBroker over the live Zerodha feed
-    feed = None
-    if settings.mode == "paper":
-        if settings.kite_api_key:
-            try:
-                from brokers.zerodha import ZerodhaBroker
-                feed = ZerodhaBroker(settings)
-            except RuntimeError as exc:
-                logger.critical("paper mode needs the live tick feed but Kite "
-                                "auth failed: %s", exc)
-                return 3
-        else:
-            logger.critical("paper mode without KITE_API_KEY has no tick "
-                            "source — fill .env (read-only use) or run "
-                            "--replay for offline sessions")
+    # single-instance guard (REVIEW N1): one live/paper session per state dir.
+    # Replays (above) are state-isolated and deliberately exempt — see pidlock.py.
+    pid_lock = PidLock(STATE_DIR)
+    try:
+        pid_lock.acquire()
+    except AlreadyRunningError as exc:
+        logger.critical("%s — refusing to start (exit code 4). If pid %s is "
+                        "not an ORB-Trader session, remove the file manually.",
+                        exc, exc.owner_pid)
+        return 4
+    try:
+        today = datetime.now(IST).date()
+        calendar = MarketCalendar()
+        ok, reason = calendar.check(today)
+        if not ok:
+            logger.critical("not a trading day: %s — exiting", reason)
             return 3
-    broker = get_broker(settings, feed=feed)
-    broker.connect()
+        lock = check_lockout(today)
+        if lock is not None:
+            logger.critical("KILL-SWITCH LOCKOUT active: %s — refusing to trade "
+                            "until the next calendar date", lock)
+            return 3
 
-    engine = build_engine(settings, broker, store, today, WallClock())
-    engine.om.reconcile_startup(datetime.now(IST))
-    tokens = resolve_universe(engine, store, settings, today)
-    if not tokens:
-        logger.critical("nothing to trade — universe is empty")
-        return 3
-    warmup_rsi(engine, calendar, today)
-    return engine.run_live(tokens)
+        store = load_instrument_store()
+        if store is None:
+            logger.critical("no instrument dump in state/ — run "
+                            "`python scripts/fetch_instruments.py` first "
+                            "(needs Kite credentials)")
+            return 3
+
+        # broker: live -> Zerodha; paper -> PaperBroker over the live Zerodha feed
+        feed = None
+        if settings.mode == "paper":
+            if settings.kite_api_key:
+                try:
+                    from brokers.zerodha import ZerodhaBroker
+                    feed = ZerodhaBroker(settings)
+                except RuntimeError as exc:
+                    logger.critical("paper mode needs the live tick feed but Kite "
+                                    "auth failed: %s", exc)
+                    return 3
+            else:
+                logger.critical("paper mode without KITE_API_KEY has no tick "
+                                "source — fill .env (read-only use) or run "
+                                "--replay for offline sessions")
+                return 3
+        broker = get_broker(settings, feed=feed)
+        broker.connect()
+
+        engine = build_engine(settings, broker, store, today, WallClock())
+        engine.om.reconcile_startup(datetime.now(IST))
+        tokens = resolve_universe(engine, store, settings, today)
+        if not tokens:
+            logger.critical("nothing to trade — universe is empty")
+            return 3
+        warmup_rsi(engine, calendar, today)
+        return engine.run_live(tokens)
+    finally:
+        # every shutdown path — clean EOD, kill-switch, crash, refused start —
+        # passes through here; release() never deletes a lock we don't own
+        pid_lock.release()
 
 
 if __name__ == "__main__":

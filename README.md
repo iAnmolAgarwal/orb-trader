@@ -74,6 +74,7 @@ Design guarantees (each enforced structurally and/or by tests):
 | `risk_manager.py` | sizing, caps, kill switch, lockout |
 | `order_manager.py` | synthetic bracket lifecycle, trailing, square-off escalation, reconciliation |
 | `journal.py` | rotating logs + append-only trade journal CSV (`logs/trade_journal.csv`) |
+| `pidlock.py` | single-instance PID lockfile (`state/orb_trader.pid`) |
 | `main.py` | startup sequence, event loop, EOD |
 | `scripts/generate_token.py` | morning token helper (human in the loop) |
 | `scripts/fetch_instruments.py` | instrument master download/cache |
@@ -109,6 +110,20 @@ Offline dry-run without any credentials:
 python scripts/replay.py generate normal /tmp/normal.jsonl
 python scripts/replay.py run /tmp/normal.jsonl
 ```
+
+## Troubleshooting
+
+- **Exit codes**: `0` clean EOD · `1` crash/safe-state · `2` kill-switch ·
+  `3` refused to start (lockout/holiday/config) · `4` another session already
+  holds the instance lock.
+- **Exit code 4** (`another ORB-Trader session (pid N) holds
+  state/orb_trader.pid`): exactly one live/paper session may run against
+  `state/` at a time. Check the owning process (`ps -p N`) and stop it, or —
+  only if pid N is not an ORB-Trader session — delete `state/orb_trader.pid`
+  by hand. A lockfile left behind by a **crash** needs no action: the next
+  start detects the dead owner and reclaims it, logging a `stale lockfile …
+  reclaiming` warning. Replay runs (`--replay` / `scripts/replay.py`) are
+  state-isolated by design and run fine alongside a live session.
 
 ## Go-Live Checklist
 

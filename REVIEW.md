@@ -223,10 +223,14 @@ lock-guarded on both threads.
 ## Minor (documented; not fixed unless noted)
 
 - **N1 — No process-instance lock.** Starting the bot twice (same day, same state
-  dir) double-manages every trade — both processes place exits/SLs. Mitigated only by
-  operator discipline (the README runbook). Recommend a pidfile/lockfile in `state/`
-  before live. Not fixed: a lockfile in `OrderManager` would break the multi-OM test
-  pattern and belongs in `main.py` (outside this review's change budget).
+  dir) double-manages every trade — both processes place exits/SLs. **RESOLVED**:
+  `pidlock.py` acquires `state/orb_trader.pid` race-free (`O_CREAT|O_EXCL`, no
+  check-then-create gap) in `main.py` before broker init. A live owner refuses
+  with exit code 4 naming the owning pid; a dead owner's stale file is reclaimed
+  with a warning; every shutdown path releases via try/finally, and release never
+  deletes a lock owned by another live process. Replays stay exempt — they are
+  state-isolated by design (fresh temp state dir, sim clock, no broker orders).
+  Regression: `tests/test_pidlock.py`.
 - **N2 — Strategy ledger desync on adopted trades** (`strategy.py`, out of scope).
   After a restart the strategy's per-side ledgers are empty while the OrderManager
   adopts live trades; when an adopted trade closes, `on_trade_closed` can leave
