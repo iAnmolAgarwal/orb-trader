@@ -190,6 +190,10 @@ class Settings:
     freak_tick_pct: float = 0.03
     candle_flush_grace_secs: int = 5
     ws_watchdog_secs: int = 30
+    # grace after the open / after a (re)connect before the no-tick watchdog
+    # arms: ticks lag 09:15:00 and the pre-open feed is naturally quiet, so the
+    # last pre-open tick must not be read as a market-hours drought at the open.
+    ws_watchdog_grace_secs: int = 60
 
     # paper mode
     paper_slippage_ticks: int = 1
@@ -256,6 +260,7 @@ class Settings:
             freak_tick_pct=_env_float("FREAK_TICK_PCT", 0.03),
             candle_flush_grace_secs=_env_int("CANDLE_FLUSH_GRACE_SECS", 5),
             ws_watchdog_secs=_env_int("WS_WATCHDOG_SECS", 30),
+            ws_watchdog_grace_secs=_env_int("WS_WATCHDOG_GRACE_SECS", 60),
             paper_slippage_ticks=_env_int("PAPER_SLIPPAGE_TICKS", 1),
             paper_capital=_env_float("PAPER_CAPITAL", 500_000.0),
             panic_squareoff=_env_bool("PANIC_SQUAREOFF", True),

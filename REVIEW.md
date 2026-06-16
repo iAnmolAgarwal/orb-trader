@@ -218,6 +218,77 @@ internally — see "clean" below) re-opens it on its own thread; a dead ticker i
 stopped and a fresh connection is scheduled on the reactor thread. `_subscribed` is
 lock-guarded on both threads.
 
+**Re-verified (2026-06-16, after the M5 live freeze).** The marshalling itself holds —
+`subscribe`/`set_mode`/connect/close are dispatched via `reactor.callFromThread`, and
+`_subscribed` is lock-guarded. But M4 left two residues that M5 fixes: (a) the *whole*
+restart sequence is now performed inside a single reactor-thread callback
+(`_reconnect_on_reactor`) rather than scheduling the `close` on the reactor thread while
+the engine thread separately drove `_start_ticker`; and (b) the forced close passed a
+bare reason with no close code (see M5). M4's thread-safety claim stands; the close
+*payload* and the post-failure recovery were the gaps.
+
+---
+
+### M5 — Watchdog forced reconnect crashed on a bare close reason, then froze the feed
+`brokers/zerodha.py` (`check_heartbeat`, `_reconnect_on_reactor`, `_ws_on_connect`,
+`_ws_on_ticks`); `config.py` (`ws_watchdog_grace_secs`)
+
+**Scenario (observed live, paper session, 2026-06-16 09:15:00).** The heartbeat
+watchdog logged `NO TICKS for 40s in market hours — forcing ticker reconnect` and the
+process raised `Exception: close reason without close code` from
+`kiteconnect/ticker.py:_close → autobahn sendClose`, after which the event loop froze
+(no further ticks, no recovery). Three distinct defects compounded:
+
+1. **The close crash.** The watchdog scheduled `kt._close(None, "watchdog reconnect")` —
+   a reason with **no close code**. autobahn's `sendClose` *requires* a code when a
+   reason is given (`protocol.py:1991`, `raise Exception("close reason without close
+   code")`); only 1000 or 3000–4999 are valid. The nudge therefore always threw.
+2. **The freeze.** `_close` runs on the **reactor thread** (it was scheduled via
+   `callFromThread`), so the exception surfaced inside twisted's `runUntilCurrent`,
+   where `_threadCallHandler` *catches and logs* it — it never reached the
+   `try/except` in `check_heartbeat`, which is on the **engine/watchdog thread**. The
+   socket stayed open-but-silent, `is_connected()` stayed `True`, and every
+   `ws_watchdog_secs` the watchdog rescheduled the same broken close — a permanent
+   no-tick wedge with no recovery, exactly the "M4 residue" symptom: the reconnect was
+   still effectively a no-op from the watchdog thread's point of view.
+3. **The false trigger at the open.** The drought fired at exactly 09:15:00. The
+   ticker connects at 09:10 and takes a few pre-open ticks; `last_tick_monotonic` then
+   carried the last pre-open tick (~09:14:20). At 09:15:00 `in_market_hours` flips
+   `True` and the 40s pre-open lull instantly exceeded the 30s threshold — a false
+   drought, not a dead feed.
+
+**Fix.**
+- **Valid close code.** The forced close always sends `_WS_CLOSE_NORMAL = 1000`
+  (`kt._close(1000, …)` for the nudge; `kt.close(1000, …)` = `stop_retry()` + `_close`
+  for the full restart). A bare reason can no longer be sent.
+- **One reactor-thread callback + crash containment.** `check_heartbeat` (engine
+  thread) only *decides*; it schedules a single `_reconnect_on_reactor(fresh)` via
+  `reactor.callFromThread`. That callback does all socket work on the reactor thread
+  and **catches everything** — an uncaught error there would be swallowed by
+  `runUntilCurrent` and silently re-wedge the feed, so it logs loudly instead.
+- **Backoff + escalation, never frozen.** Each forced reconnect increments
+  `_reconnect_attempts` and sets an exponential `_next_reconnect_monotonic` gate
+  (`ws_watchdog_secs · 2ⁿ`, capped at 120s) so a failing reconnect retries on a backoff
+  instead of hammering or giving up; after `_WATCHDOG_NUDGE_ESCALATE` (3) failed
+  nudges, or whenever the socket is already down, it escalates from a nudge to a full
+  stop+fresh-start. A tick (`_ws_on_ticks`) or a successful connect (`_ws_on_connect`)
+  clears the counters — recovery resets the machine.
+- **Grace window.** A new `ws_watchdog_grace_secs` (default 60) holds the watchdog off
+  for the first seconds after the open **and** after any (re)connect, so the pre-open
+  lull and post-connect re-establishment can't false-fire it. `last_tick_monotonic` is
+  no longer reset on a forced reconnect (it now reflects the true last tick, with the
+  backoff gate—not a faked timestamp—preventing hammering).
+
+**Tests** (`tests/test_watchdog_reconnect.py`, all reproduce-first; M4 cases in
+`tests/test_zerodha_adapter.py` updated to the new contract):
+`test_forced_close_sends_valid_code_not_bare_reason` (the exact live crash; the fake
+ticker models autobahn's contract), `test_dead_ticker_restart_uses_valid_close_code`,
+`test_reconnect_dispatched_via_reactor_not_inline` (deferred reactor proves the close
+never runs inline on the watchdog thread), `test_failing_reconnect_retries_with_backoff_and_logs`
+and `test_nudge_escalates_to_restart_after_repeated_failures` (no permanent freeze),
+`test_feed_recovery_resets_backoff`, `test_no_false_trigger_in_grace_window_after_open`
+and `test_no_false_trigger_right_after_connect`.
+
 ---
 
 ## Minor (documented; not fixed unless noted)
@@ -342,3 +413,13 @@ lock-guarded on both threads.
    the PID lockfile (`pidlock.py`, exit code 4) and the persisted per-side
    ledger (`strategy.py`) closed both former runbook footguns; see the
    resolved entries under Minor.
+7. **Watchdog reconnect under a genuinely dead feed (M5).** The crash/freeze is fixed
+   and a real drought now reconnects with backoff. Two things to watch on the next live
+   run: (a) the grace window means the *first* possible reconnect is `09:15:00 +
+   WS_WATCHDOG_GRACE_SECS` (default 60s) — if the feed is truly dead at the open, the
+   first action is ~09:16:00, which is acceptable but worth confirming against a real
+   open; (b) the nudge→restart escalation and backoff are exercised only by unit fakes,
+   not yet against a live wedged socket. *Watch for:* repeated `forcing ticker
+   reconnect`/`forcing ticker restart` lines, `watchdog forced reconnect FAILED`, or
+   `KiteTicker gave up reconnecting`. A burst that never resolves to resumed ticks means
+   the backoff cap or escalation threshold needs tuning, or the token went dead (N7).

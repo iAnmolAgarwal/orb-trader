@@ -29,6 +29,9 @@ def make_broker(fake_kite=None):
     b._known_order_ids = set()
     b._ambiguous_sigs = set()
     b.last_tick_monotonic = None
+    b._connected_monotonic = None
+    b._reconnect_attempts = 0
+    b._next_reconnect_monotonic = 0.0
     b._access_token = "t"
     return b
 
@@ -159,7 +162,8 @@ class FakeTicker:
 
     def __init__(self, connected=True):
         self.connected = connected
-        self.closed = []
+        self.closed = []          # (kind, code, reason)
+        self.retry_stopped = False
         self.subscribed = []
         self.modes = []
 
@@ -167,10 +171,19 @@ class FakeTicker:
         return self.connected
 
     def _close(self, code=None, reason=None):
-        self.closed.append(("nudge", reason))
+        # autobahn rejects a reason without a code (the M5 production crash)
+        if reason is not None and code is None:
+            raise Exception("close reason without close code")
+        self.closed.append(("nudge", code, reason))
 
     def close(self, code=None, reason=None):
-        self.closed.append(("full", reason))
+        self.retry_stopped = True
+        if reason is not None and code is None:
+            raise Exception("close reason without close code")
+        self.closed.append(("full", code, reason))
+
+    def stop_retry(self):
+        self.retry_stopped = True
 
     def subscribe(self, tokens):
         self.subscribed.append(tokens)
@@ -190,8 +203,9 @@ class TestM4TickerThreading:
 
         now = datetime(2026, 6, 12, 11, 0, tzinfo=IST)
         b.check_heartbeat(now)
-        assert ("nudge", "watchdog reconnect") in kt.closed
-        assert any(fn == kt._close for fn, _ in reactor.calls)
+        # close carries a valid code, and is marshalled via the reactor thread
+        assert ("nudge", 1000, "watchdog reconnect") in kt.closed
+        assert any(fn == b._reconnect_on_reactor for fn, _ in reactor.calls)
         assert b.last_tick_monotonic is not None
 
     def test_watchdog_restarts_dead_ticker(self, monkeypatch):
@@ -205,8 +219,9 @@ class TestM4TickerThreading:
         b._start_ticker = lambda: started.append(True)
 
         b.check_heartbeat(datetime(2026, 6, 12, 11, 0, tzinfo=IST))
-        assert ("full", "watchdog restart") in kt.closed   # retries stopped
-        assert started == [True]                           # fresh connection
+        assert ("full", 1000, "watchdog restart") in kt.closed  # retries stopped
+        assert kt.retry_stopped is True
+        assert started == [True]                                # fresh connection
 
     def test_mid_session_subscribe_goes_via_reactor(self, monkeypatch):
         reactor = FakeReactor()

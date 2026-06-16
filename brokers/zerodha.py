@@ -46,9 +46,21 @@ from twisted.internet import reactor
 from brokers.base import (BaseBroker, Order, OrderStatus, OrderType,
                           OrderUpdateCallback, Position, Side, Tick,
                           TickCallback)
-from config import IST, TOKEN_FILE, in_market_hours
+from config import IST, MARKET_OPEN, TOKEN_FILE, in_market_hours
 
 logger = logging.getLogger("orb.broker.zerodha")
+
+# WebSocket close codes / watchdog backoff. autobahn REQUIRES a close code
+# whenever a reason is supplied (a bare reason raises "close reason without
+# close code"); 1000 is the normal-closure code, which leaves the factory's
+# auto-reconnect free to re-open the socket.
+_WS_CLOSE_NORMAL = 1000
+# escalate from a gentle nudge to a full stop+fresh-start after this many
+# consecutive failed reconnect attempts (a wedged-but-"connected" socket that
+# the nudge cannot revive).
+_WATCHDOG_NUDGE_ESCALATE = 3
+# cap on the exponential backoff between forced reconnect attempts.
+_WATCHDOG_BACKOFF_CAP_SECS = 120.0
 
 _ORDER_TYPE_MAP = {
     OrderType.MARKET: KiteConnect.ORDER_TYPE_MARKET,
@@ -224,6 +236,11 @@ class ZerodhaBroker(BaseBroker):
         self._known_order_ids: set[str] = set()
         self._ambiguous_sigs: set[tuple] = set()
         self.last_tick_monotonic: float | None = None
+        # watchdog state (engine thread reads/writes; ticker thread only
+        # clears on recovery — single int/float writes, GIL-atomic)
+        self._connected_monotonic: float | None = None
+        self._reconnect_attempts: int = 0
+        self._next_reconnect_monotonic: float = 0.0
 
     # ------------------------------------------------------------------ REST
 
@@ -468,6 +485,11 @@ class ZerodhaBroker(BaseBroker):
                     len(self._subscribed))
 
     def _ws_on_connect(self, ws, response) -> None:
+        # a fresh socket: (re)arm the connect grace and clear any in-flight
+        # reconnect backoff so the watchdog judges the new connection cleanly
+        self._connected_monotonic = time_mod.monotonic()
+        self._reconnect_attempts = 0
+        self._next_reconnect_monotonic = 0.0
         with self._sub_lock:  # the engine thread may be adding tokens right now
             tokens = list(self._subscribed)
         if tokens:
@@ -478,6 +500,9 @@ class ZerodhaBroker(BaseBroker):
     def _ws_on_ticks(self, ws, ticks) -> None:
         # network thread: normalize + hand off ONLY; the callback enqueues
         self.last_tick_monotonic = time_mod.monotonic()
+        if self._reconnect_attempts:        # a tick means the feed recovered
+            self._reconnect_attempts = 0
+            self._next_reconnect_monotonic = 0.0
         cb = self._on_tick
         if cb is None:
             return
@@ -504,33 +529,90 @@ class ZerodhaBroker(BaseBroker):
             logger.exception("order-update normalization failed: %r", data)
 
     def check_heartbeat(self, now: datetime) -> None:
-        """Engine calls this every loop: silent feed in market hours beyond
-        WS_WATCHDOG_SECS forces a reconnect, loudly."""
+        """Engine calls this every loop: a silent feed in market hours beyond
+        WS_WATCHDOG_SECS forces a reconnect, loudly and with backoff.
+
+        Runs on the ENGINE thread — it only *decides*; the actual websocket
+        work is marshalled onto the reactor thread (M4). A grace window after
+        the open / after a (re)connect keeps the natural pre-open lull from
+        false-firing the watchdog at 09:15:00 (M5)."""
         if self._ticker is None or self.last_tick_monotonic is None:
             return
         if not in_market_hours(now):
             return
-        silent = time_mod.monotonic() - self.last_tick_monotonic
-        if silent > self.settings.ws_watchdog_secs:
-            logger.critical("NO TICKS for %.0fs in market hours — forcing "
-                            "ticker reconnect", silent)
-            self.last_tick_monotonic = time_mod.monotonic()  # avoid hammering
-            kt = self._ticker
-            try:
-                if kt.is_connected():
-                    # connected-but-silent: drop the socket ON THE REACTOR
-                    # THREAD and let the factory's own auto-reconnect re-open
-                    # and resubscribe (kiteticker resubscribes internally on
-                    # every non-first connect, and our on_connect re-sends the
-                    # full token set as well)
-                    reactor.callFromThread(kt._close, None, "watchdog reconnect")
-                else:
-                    # connection is down and its retry loop is dead/exhausted —
-                    # stop the old machinery and start a fresh connection
-                    reactor.callFromThread(kt.close, None, "watchdog restart")
-                    self._start_ticker()
-            except Exception:
-                logger.exception("watchdog reconnect failed")
+        mono = time_mod.monotonic()
+        # Grace: ticks lag the open and the pre-open feed is naturally quiet,
+        # so the last pre-open tick must not arm the watchdog at the open; and
+        # a freshly (re)connected socket needs time to re-establish/resubscribe
+        # before its silence counts.
+        grace = self.settings.ws_watchdog_grace_secs
+        secs_since_open = (now - datetime.combine(
+            now.date(), MARKET_OPEN, tzinfo=IST)).total_seconds()
+        if secs_since_open < grace:
+            return
+        if (self._connected_monotonic is not None
+                and mono - self._connected_monotonic < grace):
+            return
+        silent = mono - self.last_tick_monotonic
+        if silent <= self.settings.ws_watchdog_secs:
+            return
+        if mono < self._next_reconnect_monotonic:
+            return  # a recent forced reconnect is still in its backoff window
+
+        self._reconnect_attempts += 1
+        backoff = min(_WATCHDOG_BACKOFF_CAP_SECS,
+                      self.settings.ws_watchdog_secs
+                      * (2 ** (self._reconnect_attempts - 1)))
+        self._next_reconnect_monotonic = mono + backoff
+        try:
+            connected = self._ticker.is_connected()
+        except Exception:
+            logger.exception("watchdog: is_connected() raised — treating as down")
+            connected = False
+        # a wedged-but-"connected" socket that a nudge can't revive escalates
+        # to a full stop+fresh-start; a down socket restarts immediately
+        fresh = (not connected
+                 or self._reconnect_attempts > _WATCHDOG_NUDGE_ESCALATE)
+        logger.critical("NO TICKS for %.0fs in market hours — forcing ticker "
+                        "%s (attempt %d; backing off %.0fs before any retry)",
+                        silent, "restart" if fresh else "reconnect",
+                        self._reconnect_attempts, backoff)
+        # ALL websocket work must run on the reactor thread (M4). callFromThread
+        # only queues; an exception inside the queued call surfaces on the
+        # reactor thread (NOT here), so _reconnect_on_reactor must swallow its
+        # own failures — the backoff above guarantees a retry either way.
+        reactor.callFromThread(self._reconnect_on_reactor, fresh)
+
+    def _reconnect_on_reactor(self, fresh: bool) -> None:
+        """Forced reconnect, executed ON the reactor thread (scheduled via
+        callFromThread). MUST NOT raise: an uncaught error here is swallowed by
+        twisted's runUntilCurrent and would silently wedge the feed with no
+        recovery. The forced close always carries a NORMAL close code (1000) —
+        a bare reason crashed autobahn ('close reason without close code') and
+        the watchdog then repeated the broken close every cycle, freezing the
+        feed (M5)."""
+        kt = self._ticker
+        if kt is None:
+            return
+        try:
+            if not fresh:
+                # connected-but-silent: drop the socket and let the factory's
+                # own auto-reconnect re-open + resubscribe (KiteTicker
+                # resubscribes on every non-first connect; our on_connect
+                # re-sends the full token set too)
+                kt._close(_WS_CLOSE_NORMAL, "watchdog reconnect")
+            else:
+                # down or nudges exhausted: stop the old retry machinery and
+                # stand up a fresh connection — all on this (reactor) thread.
+                try:
+                    kt.close(_WS_CLOSE_NORMAL, "watchdog restart")
+                except Exception:
+                    logger.warning("watchdog: close during restart raised",
+                                   exc_info=True)
+                self._start_ticker()
+        except Exception:
+            logger.critical("watchdog forced reconnect FAILED on the reactor "
+                            "thread — retrying with backoff", exc_info=True)
 
     def stop_ticker(self) -> None:
         if self._ticker is not None:
