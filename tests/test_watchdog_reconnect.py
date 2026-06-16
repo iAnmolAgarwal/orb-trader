@@ -335,3 +335,33 @@ def test_no_reconnect_outside_market_hours(monkeypatch):
 
     b.check_heartbeat(datetime(2026, 6, 12, 16, 0, tzinfo=IST))
     assert kt.closed == []
+
+
+# ---------------------------------------------------------------------------
+# Same bug family as M5 on the SHUTDOWN path: stop_ticker must use a valid
+# close code and run on the reactor thread (it previously did close(reason=...)
+# with a bare reason, inline on the engine thread).
+# ---------------------------------------------------------------------------
+
+def test_stop_ticker_uses_valid_code_via_reactor(monkeypatch):
+    reactor = DeferredReactor()             # records, does NOT execute
+    monkeypatch.setattr(zmod, "reactor", reactor)
+    b, kt = make_broker(connected=True)
+
+    b.stop_ticker()
+    assert b._ticker is None                # detached so a second call is a no-op
+    assert kt.closed == []                  # not closed inline on the engine thread
+    assert len(reactor.calls) == 1          # teardown marshalled onto the reactor
+    fn, fargs = reactor.calls[0]
+    fn(*fargs)                              # run as the reactor thread would
+    assert kt.retry_stopped is True
+    assert ("full", 1000, "shutdown") in kt.closed
+
+
+def test_stop_ticker_noop_when_no_ticker(monkeypatch):
+    reactor = DeferredReactor()
+    monkeypatch.setattr(zmod, "reactor", reactor)
+    b, _ = make_broker(connected=True)
+    b._ticker = None
+    b.stop_ticker()                         # must not raise
+    assert reactor.calls == []

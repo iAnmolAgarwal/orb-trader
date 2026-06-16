@@ -615,13 +615,21 @@ class ZerodhaBroker(BaseBroker):
                             "thread — retrying with backoff", exc_info=True)
 
     def stop_ticker(self) -> None:
-        if self._ticker is not None:
+        kt = self._ticker
+        if kt is None:
+            return
+
+        def _shutdown() -> None:
+            # close() = stop_retry() + _close(1000): a NORMAL close code (M5 —
+            # a bare reason crashes autobahn) and on the reactor thread (M4 —
+            # the old inline close() was a cross-thread call into the reactor).
             try:
-                self._ticker.stop_retry()
-            except Exception:
-                pass
-            try:
-                self._ticker.close(reason="shutdown")
+                kt.close(_WS_CLOSE_NORMAL, "shutdown")
             except Exception:
                 logger.debug("ticker close during shutdown raised", exc_info=True)
-            self._ticker = None
+
+        if reactor.running:
+            reactor.callFromThread(_shutdown)
+        else:
+            _shutdown()
+        self._ticker = None
