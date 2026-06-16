@@ -164,6 +164,10 @@ class Settings:
     )
     index_underlyings: tuple[str, ...] = ("NIFTY", "BANKNIFTY")
     enable_index_options: bool = False
+    # refuse to start if fewer than this many watchlist equities resolve against
+    # the instrument dump (guards against a silent universe shrink from a
+    # delisting/rename/typo). 0 = disabled (log a warning but start anyway).
+    watchlist_min_resolved: int = 0
 
     # strategy — RSI(14) on the 5-minute timeframe, 70/30 bands
     rsi_length: int = 14
@@ -239,7 +243,8 @@ class Settings:
             margin_headroom=_env_float("MARGIN_HEADROOM", 0.90),
             watchlist=_env_list("WATCHLIST", cls.watchlist),
             index_underlyings=_env_list("INDEX_UNDERLYINGS", ("NIFTY", "BANKNIFTY")),
-            enable_index_options=_env_bool("ENABLE_INDEX_OPTIONS", True),
+            enable_index_options=_env_bool("ENABLE_INDEX_OPTIONS", False),
+            watchlist_min_resolved=_env_int("WATCHLIST_MIN_RESOLVED", 0),
             rsi_length=_env_int("RSI_LENGTH", 14),
             rsi_overbought=_env_float("RSI_OVERBOUGHT", 70.0),
             rsi_oversold=_env_float("RSI_OVERSOLD", 30.0),

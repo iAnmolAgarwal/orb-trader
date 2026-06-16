@@ -41,6 +41,10 @@ logger = logging.getLogger("orb.main")
 HARD_DEADLINE = time(15, 25)  # 15:20 EOD + 5min grace → emergency hammer
 
 
+class UniverseError(RuntimeError):
+    """Too few watchlist symbols resolved — refuse to start (exit code 3)."""
+
+
 class WallClock:
     def now(self) -> datetime:
         return datetime.now(IST)
@@ -297,16 +301,36 @@ def resolve_universe(engine: TradingEngine, store: InstrumentStore,
     """Watchlist equities + current-month index futures (signal instruments)."""
     tokens: list[int] = []
     metas = []
+    resolved: list[str] = []
+    skipped: list[str] = []
     for symbol in settings.watchlist:
         try:
             meta = store.equity(symbol)
         except KeyError:
-            logger.warning("watchlist symbol %s not in instrument dump — skipped",
-                           symbol)
+            skipped.append(symbol)
             continue
         engine.strategy.track_equity(meta)
         metas.append(meta)
         tokens.append(meta.token)
+        resolved.append(symbol)
+    # A silent universe shrink (a delisting/rename/typo dropping a symbol with
+    # only a per-line warning) is exactly the drift class that bit us — make
+    # the count loud, and let an operator set a hard floor.
+    requested = len(settings.watchlist)
+    if skipped:
+        logger.warning("WATCHLIST SHRANK: %d/%d equities resolved — %d skipped "
+                       "(not in instrument dump): %s", len(resolved), requested,
+                       len(skipped), ", ".join(skipped))
+    else:
+        logger.info("watchlist: all %d equities resolved", requested)
+    if len(resolved) < settings.watchlist_min_resolved:
+        raise UniverseError(
+            f"only {len(resolved)}/{requested} watchlist equities resolved, "
+            f"below WATCHLIST_MIN_RESOLVED={settings.watchlist_min_resolved} — "
+            f"refusing to start (skipped: {', '.join(skipped) or 'none'}). "
+            f"Re-run scripts/fetch_instruments.py or fix WATCHLIST.")
+
+    index_resolved: list[str] = []
     if settings.enable_index_options:
         for underlying in settings.index_underlyings:
             try:
@@ -317,9 +341,13 @@ def resolve_universe(engine: TradingEngine, store: InstrumentStore,
             engine.strategy.track_index_future(underlying, fut)
             metas.append(fut)
             tokens.append(fut.token)
+            index_resolved.append(underlying)
     if isinstance(engine.broker, PaperBroker):
         engine.broker.register_instruments(metas)
-    logger.info("universe resolved: %d signal instruments", len(tokens))
+    logger.info("universe resolved: %d signal instruments — %d equities%s",
+                len(tokens), len(resolved),
+                f" + {len(index_resolved)} index futures ({', '.join(index_resolved)})"
+                if index_resolved else " (index options OFF)")
     return tokens
 
 
@@ -433,7 +461,11 @@ def main(argv=None) -> int:
 
         engine = build_engine(settings, broker, store, today, WallClock())
         engine.om.reconcile_startup(datetime.now(IST))
-        tokens = resolve_universe(engine, store, settings, today)
+        try:
+            tokens = resolve_universe(engine, store, settings, today)
+        except UniverseError as exc:
+            logger.critical("%s", exc)
+            return 3
         if not tokens:
             logger.critical("nothing to trade — universe is empty")
             return 3
