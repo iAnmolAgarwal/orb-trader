@@ -158,11 +158,12 @@ class Settings:
 
     # watchlist
     watchlist: tuple[str, ...] = (
-        "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY",
-        "TCS", "SBIN", "AXISBANK", "TATAMOTORS",
+        "RELIANCE", "HDFCBANK", "ICICIBANK", "SBIN", "AXISBANK",
+        "BHARTIARTL", "INFY", "TCS", "LT", "BAJFINANCE",
+        "MARUTI", "TMPV", "TATASTEEL", "HINDALCO", "ITC",
     )
     index_underlyings: tuple[str, ...] = ("NIFTY", "BANKNIFTY")
-    enable_index_options: bool = True
+    enable_index_options: bool = False
 
     # strategy — RSI(14) on the 5-minute timeframe, 70/30 bands
     rsi_length: int = 14
