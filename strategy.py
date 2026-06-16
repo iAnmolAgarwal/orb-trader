@@ -350,6 +350,12 @@ class Strategy:
     # -- entry evaluation ---------------------------------------------------------
 
     def _evaluate_entry(self, t: TrackedInstrument, candle) -> None:
+        if candle.synthetic:
+            # a feed gap synthesizes zero-volume candles that repeat the last
+            # real close; entering on one opens a position at a stale price
+            # with no fresh tick confirmation. Entries require a real candle
+            # (trailing is guarded the same way — REVIEW hunt #5).
+            return
         eval_time = candle.close_time
         if not entries_allowed(eval_time):
             return

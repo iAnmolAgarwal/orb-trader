@@ -125,6 +125,27 @@ def test_vwap_unavailable_blocks():
     assert sink.calls == []
 
 
+def test_synthetic_candle_never_triggers_entry():
+    """A feed gap synthesizes zero-volume 1m candles that repeat the last real
+    close (data_handler._synthesize). Acting on one would open a position at a
+    stale price with no fresh tick confirmation — entries must require a real,
+    volume-bearing candle (trailing is already guarded the same way)."""
+    strat, dh, sink = make_strategy()
+    # arm with a real, inside-range candle (locks ORB, emits nothing)
+    strat.on_candle_close(TOKEN, c1m(10, 0, 100.0), "1m")
+    assert sink.calls == []
+    assert strat._tracked[TOKEN].state == "ARMED"
+    # a synthetic breakout candle must NOT enter
+    synth = Candle(token=TOKEN, start=ts(10, 1), open=101.6, high=101.6,
+                   low=101.6, close=101.6, volume=0, synthetic=True)
+    strat.on_candle_close(TOKEN, synth, "1m")
+    assert sink.calls == []
+    # control: an identical REAL candle DOES enter — the synthetic flag is the
+    # only difference
+    strat.on_candle_close(TOKEN, c1m(10, 2, 101.6), "1m")
+    assert len(sink.calls) == 1
+
+
 # ---------------------------------------------------------------------------
 # RSI filter at the exact bands
 # ---------------------------------------------------------------------------
