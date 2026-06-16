@@ -311,6 +311,23 @@ def test_square_off_escalates_until_flat(env):
     assert journal.rows()[0]["exit_reason"] == "TIME_SQUAREOFF"
 
 
+def test_entry_rejection_logged_loudly_with_reason(env, caplog):
+    """An F&O-ban / RMS reject of an entry must surface at WARNING with the
+    broker's reason — not vanish into an INFO line — so 'why didn't we trade X'
+    is answerable from the log."""
+    broker, risk, journal, om = env
+    trade = om.handle_signal(eq_signal(), NOW)
+    entry_id = trade.entry_order_id
+    broker.orders[entry_id].status_message = "RMS: security in ban period"
+    with caplog.at_level("WARNING", logger="orb.orders"):
+        broker.emit(entry_id, status=OrderStatus.REJECTED, filled_qty=0)
+    assert trade.state == "ABORTED"
+    recs = [r for r in caplog.records if "REJECTED" in r.getMessage()]
+    assert recs, "entry rejection must be logged at >= WARNING"
+    assert recs[0].levelname == "WARNING"
+    assert "ban period" in recs[0].getMessage()
+
+
 def test_square_off_alert_when_not_flat(env, caplog):
     broker, _, _, om = env
     trade = om.handle_signal(eq_signal(), NOW)

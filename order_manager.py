@@ -368,8 +368,10 @@ class OrderManager:
         elif order.status in (OrderStatus.CANCELLED, OrderStatus.REJECTED):
             trade.entry_done = True
             if trade.qty_filled == 0:
-                logger.info("trade %s: entry %s with no fill — aborting",
-                            trade.trade_id, order.status.value)
+                logger.warning("trade %s: entry %s with no fill — aborting%s",
+                               trade.trade_id, order.status.value,
+                               f" ({order.status_message})"
+                               if order.status_message else "")
                 self.risk.refund_unfilled(SizedOrderPlan(
                     signal=trade.signal, qty=trade.qty_planned, lots=trade.lots,
                     est_margin=trade.est_margin, risk_amount=trade.risk_amount))
