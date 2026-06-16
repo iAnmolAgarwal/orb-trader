@@ -239,14 +239,85 @@ def run_replay_file(settings, path: str) -> int:
     return code
 
 
+def run_real_replay(settings, tick_path: Path, state_dir: Path | None = None,
+                    journal_path: Path | None = None):
+    """Replay a REAL recording (scripts/record_ticks.py) through the pipeline,
+    using the cached instrument dump, the recorded watchlist, and the recorded
+    date — unlike run_replay() which is hardwired to the synthetic UNIVERSE.
+
+    Like run_replay, it NEVER touches the live state/ directory (fresh temp dir
+    unless given one). RSI warms from no historicals here → suppressed (the
+    paper feed has none), matching a credentials-light replay."""
+    if state_dir is None:
+        state_dir = Path(tempfile.mkdtemp(prefix="orb-realreplay-"))
+        print(f"replay state dir: {state_dir}")
+    if journal_path is None:
+        journal_path = state_dir / "trade_journal.csv"
+    from main import (SimClock, build_engine, load_instrument_store,
+                      resolve_universe, warmup_rsi)
+    from config import MarketCalendar
+    from journal import setup_logging
+
+    setup_logging(settings)
+    meta, ticks = load_tick_file(tick_path)
+    if not meta.get("real"):
+        print("WARNING: meta lacks real=true — is this a synthetic file? Use "
+              "`run` for synthetic scenarios.")
+    symbols = list((meta.get("symbols") or {}).keys())
+    if not symbols:
+        print("REFUSED: recording meta has no symbols")
+        return 3, None
+    today = date.fromisoformat(meta["date"])
+    store = load_instrument_store()
+    if store is None:
+        print("REFUSED: no instrument dump in state/ — run fetch_instruments.py")
+        return 3, None
+    replay_settings = replace(
+        settings, mode="paper", watchlist=tuple(symbols),
+        enable_index_options=False, watchlist_min_resolved=0,
+        capital_override=float(meta.get("capital") or settings.paper_capital),
+    )
+    lock = check_lockout(today, state_dir)
+    if lock is not None:
+        print(f"REFUSED: kill-switch lockout active for {today}")
+        return 3, None
+    broker = PaperBroker(replay_settings, feed=None)
+    clock = SimClock(datetime.combine(today, datetime.min.time(),
+                                      tzinfo=IST).replace(hour=9, minute=0))
+    try:
+        engine = build_engine(replay_settings, broker, store, today, clock,
+                              state_dir=state_dir, journal_path=journal_path)
+    except LockedOutError as exc:
+        print(f"REFUSED: {exc}")
+        return 3, None
+    engine.om.reconcile_startup(clock.now())
+    resolve_universe(engine, store, replay_settings, today)
+    warmup_rsi(engine, MarketCalendar(), today)
+    print(f"replaying {len(ticks)} real ticks for {today} "
+          f"({len(symbols)} symbols)")
+    code = engine.run_replay(iter(ticks))
+    return code, engine
+
+
+def run_real_replay_file(settings, path: str) -> int:
+    code, engine = run_real_replay(settings, Path(path))
+    if engine is not None:
+        summary = engine.om.eod_summary()
+        print(f"real replay finished: exit_code={code} {summary}")
+    return code
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="ORB-Trader replay harness")
     sub = p.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("generate", help="write a synthetic scenario tick file")
     g.add_argument("scenario", choices=["normal", "killswitch"])
     g.add_argument("out", type=Path)
-    r = sub.add_parser("run", help="replay a tick file through the pipeline")
+    r = sub.add_parser("run", help="replay a SYNTHETIC scenario tick file")
     r.add_argument("tickfile", type=Path)
+    rr = sub.add_parser("run-real",
+                        help="replay a REAL recording (scripts/record_ticks.py)")
+    rr.add_argument("tickfile", type=Path)
     args = p.parse_args()
     if args.cmd == "generate":
         fn = generate_normal if args.scenario == "normal" else generate_killswitch
@@ -254,6 +325,8 @@ def main() -> int:
         print(f"wrote {out}")
         return 0
     from config import Settings
+    if args.cmd == "run-real":
+        return run_real_replay_file(Settings.from_env(), args.tickfile)
     return run_replay_file(Settings.from_env(), args.tickfile)
 
 
