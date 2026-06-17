@@ -310,3 +310,36 @@ per-side ledger persistence · REST token-rejection loudness & resting-SL protec
 
 Not merged to `main` — left on the branch pending your review of the documented items
 (esp. F1). `pytest -q`: **187 passed.**
+
+---
+
+## Live-session flags — surfaced during the 2026-06-17 paper run (address after close)
+
+### LIVE-1 (Major, pre-live) — `MARGIN_RATE=0.20` is a static assumption, not the broker's real per-scrip MIS margin
+`config.py` (`margin_rate`), `risk_manager.py` (margin cap in `size_order`).
+
+**Observed live (2026-06-17 ~09:37).** With ₹200k capital the bot held 3 longs totalling
+**₹899,662 gross notional** (MARUTI 383.6k + INFY 180.0k + ITC 336.1k) on **₹179,932 of
+margin = 100% of the `capital × 0.90 headroom = ₹180k` budget**. That is correct and
+within all configured limits — it's intraday MIS leverage (`margin_rate=0.20` ⇒ 5×),
+and worst-case risk if all three SLs fill at trigger is only **₹5,720 (2.9%)**. The
+gross figure is exposure, not risk.
+
+**Why it's a flag for live.** The 5× is a *fixed config number*. Zerodha sets MIS margin
+**per scrip under SEBI peak-margin rules**, and for some names it is higher than 20%. The
+sizer assumes 5× regardless, so in live trading an order can be **REJECTED for
+insufficient margin** (invisible in paper, where fills are simulated). Two related tails:
+(a) SL-M fills worse than trigger on a gap, amplified by leverage, so real worst-case
+> 2.9%; (b) all positions were same-side (LONG) ⇒ correlated drawdown, so the
+"independent 1% risks" understates a market-wide down move.
+
+**Recommendation.**
+1. Before any live run, reconcile `MARGIN_RATE` with the broker's *actual* per-scrip MIS
+   margin (Kite margin API / margin calculator), or read it dynamically rather than
+   hardcoding 0.20. Consider a conservative floor (e.g. 0.25–0.30) if unsure.
+2. Decide the leverage deliberately — raise `MARGIN_RATE` toward 1.0 for less/no leverage,
+   and/or lower `MAX_CONCURRENT_POSITIONS` / `RISK_PER_TRADE` to cap correlated exposure.
+3. Add a pre-live check that the bot's assumed margin per order ≤ broker-reported
+   requirement, failing loudly rather than discovering it via a live reject.
+
+*(Further intraday flags will be appended here as they surface.)*
