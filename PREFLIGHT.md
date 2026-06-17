@@ -343,3 +343,56 @@ insufficient margin** (invisible in paper, where fills are simulated). Two relat
    requirement, failing loudly rather than discovering it via a live reject.
 
 *(Further intraday flags will be appended here as they surface.)*
+
+### SIGNAL-1 (Major, signal layer) — post-trade forensics of the 2026-06-17 session (0/5 win rate)
+Forensic review of the day's 5 placed trades. **Caveats:** (A) paper fills (`PaperBroker`,
+1-tick slippage, synchronous) — *no real slippage/latency is measurable*; (B) n=5, one
+session — **not statistically significant**, all thresholds below must be backtested; (C)
+bar volume/OHLC were not logged today — volume/wick points are recommendations, not
+measurements (SIGNAL-2 instrumentation fixes this going forward).
+
+**Exact signal values at trigger (from logs):**
+
+| Time | Sym | Side | Close | ORB hi/lo | VWAP | RSI | Breakout margin | Exit |
+|---|---|---|---|---|---|---|---|---|
+| 09:31 | MARUTI | LONG | 13703.00 | 13700.00/13634.00 | 13664.51 | suppressed | +0.022% | SL_HIT (−2100) |
+| 09:32 | INFY | LONG | 1160.90 | 1160.50/1148.00 | 1156.69 | suppressed | +0.034% | SQUAREOFF (−651) |
+| 09:36 | ITC | LONG | 292.00 | 291.95/290.40 | 291.17 | suppressed | **+0.017% (1 tick)** | SL_HIT (−1899) |
+| 12:00 | HDFCBANK | LONG | 790.80 | 787.65/783.15 | 788.56 | 56.4 | +0.40% | SQUAREOFF (−914) |
+| 12:33 | ICICIBANK | SHORT | 1335.70 | 1343.50/1337.20 | 1340.33 | 34.8 | −0.11% | SQUAREOFF (−179) |
+
+**Rule compliance: every entry honored the spec exactly — no code violation.** The defect is
+that the rules *admit noise*. Structural weaknesses, ranked:
+
+1. **No breakout-margin requirement** — `close > orb_high` is a bare inequality. The 3 morning
+   longs cleared by **1–4 ticks (0.017–0.034%)**; ITC triggered on a single tick. These are
+   noise, not breakouts. → margin gate `close ≥ orb_high + max(k·ATR₅, 0.0015·price)` **or**
+   `(close−orb_high) ≥ 0.25·ORB_range`. (Blocks all 3 morning losers; keeps HDFCBANK.)
+2. **RSI filter disabled all morning** — no historical add-on ⇒ `suppressed` until ~10:30, so
+   the 3 worst trades ran with no overbought gate. → subscribe the add-on or seed RSI from a
+   synthetic pre-open/first-bars warmup so the 70/30 gate is live from 09:30.
+3. **No volume confirmation** — → require `vol(breakout_bar) ≥ 1.5–2.0 × mean(09:15–09:29 1m vol)`.
+4. **No market-regime gate** — 4 correlated longs into a weak tape. → allow LONG only if
+   NIFTY/sector index > its own VWAP (and inverse for shorts).
+5. **No candle-quality/wick filter** — → upper-third close `(close−low)/(high−low) ≥ 0.66`,
+   small opposing wick `(high−close) ≤ 0.3·(high−low)`, body dominance `≥ 0.5·range`.
+6. **Stops whipsawed + SL-M slippage** — tight ORB-boundary stops; MARUTI exited 13625 vs SL
+   13634. → consider ATR-based stops (size still risking 1%) + a live slippage cap (abort if
+   fill > 0.10% past signal).
+
+**Failure modes:** MARUTI/ITC = marginal morning false breakouts → immediate reversal → SL_HIT;
+INFY/HDFCBANK/ICICIBANK = no follow-through → drifted to the 15:15 square-off (0/5 reached
+target). Execution and risk layers were clean — the failure was entirely in signal *quality*.
+
+**Validation mandate:** backtest every filter over ≥1–2 months via `replay.py run-real` on
+recorded sessions before adoption; measure joint effect on win-rate, expectancy (R), trade
+count, and max-DD. Do not tune on this single day.
+
+### SIGNAL-2 (instrumentation) — log breakout-bar OHLCV + margin at signal time
+Today's logs carried ORB/VWAP/RSI at signal but **not** the breakout bar's open/high/low/volume,
+so signal *quality* (volume conviction, wick rejection, margin) could not be audited post-hoc.
+**Resolved:** the `SIGNAL` log line now includes `bar O/H/L/V` and the breakout margin (pure
+observability, no behavior change). Backtest-grade candle data already comes from
+`record_ticks.py` (captures cumulative volume ⇒ replay reconstructs full OHLCV) — so the
+filter-validation dataset is covered by recording a session; this just makes *live* signals
+auditable too.
