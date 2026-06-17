@@ -376,9 +376,16 @@ class Strategy:
         signal = self._build_signal(t, side, close)
         if signal is None:
             return
-        logger.info("SIGNAL %s %s @ %.2f (orb %.2f/%.2f vwap %.2f rsi %s)",
+        # breakout margin beyond the broken ORB boundary (positive = through it)
+        margin = (close - t.orb_high) if side == "LONG" else (t.orb_low - close)
+        # log the breakout BAR's OHLCV + margin so signal quality (volume
+        # conviction, wick rejection, margin) is auditable post-hoc (SIGNAL-2)
+        logger.info("SIGNAL %s %s @ %.2f (orb %.2f/%.2f vwap %.2f rsi %s | "
+                    "bar O%.2f H%.2f L%.2f V%d | margin %+.2f %+.3f%%)",
                     side, t.symbol, close, t.orb_high, t.orb_low, vwap,
-                    f"{rsi:.1f}" if rsi is not None else "suppressed")
+                    f"{rsi:.1f}" if rsi is not None else "suppressed",
+                    candle.open, candle.high, candle.low, candle.volume,
+                    margin, margin / close * 100)
         accepted = self.sink(signal, eval_time)
         if accepted is not None:
             t.in_position = True

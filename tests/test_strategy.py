@@ -125,6 +125,21 @@ def test_vwap_unavailable_blocks():
     assert sink.calls == []
 
 
+def test_signal_log_carries_breakout_bar_ohlcv_and_margin(caplog):
+    """Signal-layer forensics (SIGNAL-2): every generated signal must log the
+    breakout bar's O/H/L/V and the breakout margin so signal quality (volume
+    conviction, wick rejection, margin) is auditable post-hoc."""
+    strat, dh, sink = make_strategy()
+    bar = Candle(token=TOKEN, start=ts(10, 0), open=101.20, high=101.80,
+                 low=101.00, close=101.60, volume=5000)
+    with caplog.at_level("INFO", logger="orb.strategy"):
+        strat.on_candle_close(TOKEN, bar, "1m")
+    assert len(sink.calls) == 1
+    msg = next(r.getMessage() for r in caplog.records if "SIGNAL LONG" in r.getMessage())
+    for token in ("bar O101.20", "H101.80", "L101.00", "V5000", "margin +0.60"):
+        assert token in msg, f"missing {token!r} in: {msg}"
+
+
 def test_synthetic_candle_never_triggers_entry():
     """A feed gap synthesizes zero-volume 1m candles that repeat the last real
     close (data_handler._synthesize). Acting on one would open a position at a
