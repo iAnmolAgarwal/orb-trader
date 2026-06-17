@@ -180,6 +180,13 @@ class Settings:
     orb_min_range_pct: float = 0.001
     orb_max_range_pct: float = 0.03
     allow_reentry: bool = False
+    # signal-quality entry filters (SIGNAL-1). All default 0.0 = OFF/permissive,
+    # so behavior is unchanged until deliberately enabled per A/B test. A
+    # breakout must clear EVERY enabled gate. UNBACKTESTED — validate via replay.
+    breakout_min_margin_pct: float = 0.0   # min close-beyond-ORB as fraction of price (e.g. 0.0015)
+    breakout_min_range_frac: float = 0.0   # ... as fraction of the ORB range (e.g. 0.25)
+    breakout_volume_mult: float = 0.0      # breakout-bar vol >= mult x ORB-window avg 1m vol (e.g. 1.5)
+    breakout_min_body_frac: float = 0.0    # favorable close position within the bar range (e.g. 0.66)
 
     # order behavior
     entry_order_style: str = "marketable_limit"  # or "market" (equities only)
@@ -255,6 +262,10 @@ class Settings:
             orb_min_range_pct=_env_float("ORB_MIN_RANGE_PCT", 0.001),
             orb_max_range_pct=_env_float("ORB_MAX_RANGE_PCT", 0.03),
             allow_reentry=_env_bool("ALLOW_REENTRY", False),
+            breakout_min_margin_pct=_env_float("BREAKOUT_MIN_MARGIN_PCT", 0.0),
+            breakout_min_range_frac=_env_float("BREAKOUT_MIN_RANGE_FRAC", 0.0),
+            breakout_volume_mult=_env_float("BREAKOUT_VOLUME_MULT", 0.0),
+            breakout_min_body_frac=_env_float("BREAKOUT_MIN_BODY_FRAC", 0.0),
             entry_order_style=_env_str("ENTRY_ORDER_STYLE", "marketable_limit").lower(),
             entry_limit_offset_ticks=_env_int("ENTRY_LIMIT_OFFSET_TICKS", 5),
             sl_protection_offset_ticks=_env_int("SL_PROTECTION_OFFSET_TICKS", 20),

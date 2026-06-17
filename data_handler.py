@@ -61,6 +61,7 @@ class OpeningRange:
     high: float
     low: float
     n_candles: int
+    avg_volume: float = 0.0   # mean 1m volume of the REAL bars in the window
 
     def range_pct(self, ref_price: float) -> float:
         return (self.high - self.low) / ref_price if ref_price else 0.0
@@ -348,6 +349,7 @@ class DataHandler:
                     high=max(c.high for c in window),
                     low=min(c.low for c in window),
                     n_candles=len(window),
+                    avg_volume=sum(c.volume for c in real) / len(real),
                 )
             else:
                 st.orb = None

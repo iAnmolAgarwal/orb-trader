@@ -140,6 +140,54 @@ def test_signal_log_carries_breakout_bar_ohlcv_and_margin(caplog):
         assert token in msg, f"missing {token!r} in: {msg}"
 
 
+def _bar(close, h=None, l=None, o=None, vol=1000, m=0):
+    o = close if o is None else o
+    h = close if h is None else h
+    l = close if l is None else l
+    return Candle(token=TOKEN, start=ts(10, m), open=o, high=h, low=l,
+                  close=close, volume=vol)
+
+
+# ---------------------------------------------------------------------------
+# Signal-quality entry filters (SIGNAL-1) — all default OFF (existing tests
+# above prove default behavior is unchanged); each gate blocks when enabled.
+# ---------------------------------------------------------------------------
+
+def test_breakout_margin_pct_filter_blocks_thin_breakout():
+    strat, dh, sink = make_strategy(breakout_min_margin_pct=0.001)  # 0.1%
+    strat.on_candle_close(TOKEN, _bar(101.05, m=0), "1m")   # margin 0.05/101.05=0.05% < 0.1%
+    assert sink.calls == []
+    strat.on_candle_close(TOKEN, _bar(101.60, m=1), "1m")   # margin 0.59% >= 0.1%
+    assert len(sink.calls) == 1
+
+
+def test_breakout_range_frac_filter_blocks_shallow_breakout():
+    strat, dh, sink = make_strategy(breakout_min_range_frac=0.25)  # ORB range = 2.0
+    strat.on_candle_close(TOKEN, _bar(101.30, m=0), "1m")   # margin 0.30 < 0.25*2.0=0.50
+    assert sink.calls == []
+    strat.on_candle_close(TOKEN, _bar(101.60, m=1), "1m")   # margin 0.60 >= 0.50
+    assert len(sink.calls) == 1
+
+
+def test_volume_filter_blocks_low_volume_breakout():
+    strat, dh, sink = make_strategy(breakout_volume_mult=1.5)
+    dh.orb[TOKEN] = OpeningRange(high=101.0, low=99.0, n_candles=15, avg_volume=10000)
+    strat.on_candle_close(TOKEN, _bar(101.60, vol=5000, m=0), "1m")    # 5000 < 1.5*10000
+    assert sink.calls == []
+    strat.on_candle_close(TOKEN, _bar(101.70, vol=20000, m=1), "1m")   # 20000 >= 15000
+    assert len(sink.calls) == 1
+
+
+def test_body_filter_blocks_wick_rejection():
+    strat, dh, sink = make_strategy(breakout_min_body_frac=0.66)
+    # breakout bar closes near its low with a big upper wick → rejection
+    strat.on_candle_close(TOKEN, _bar(101.55, h=102.0, l=101.50, o=101.6, m=0), "1m")
+    assert sink.calls == []                              # body frac 0.10 < 0.66
+    # decisive bar: closes near its high
+    strat.on_candle_close(TOKEN, _bar(101.60, h=101.70, l=101.0, o=101.1, m=1), "1m")
+    assert len(sink.calls) == 1                          # body frac 0.86 >= 0.66
+
+
 def test_synthetic_candle_never_triggers_entry():
     """A feed gap synthesizes zero-volume 1m candles that repeat the last real
     close (data_handler._synthesize). Acting on one would open a position at a

@@ -164,6 +164,7 @@ class TrackedInstrument:
         self._rsi_suppression_logged = False
         self.orb_high: float | None = None
         self.orb_low: float | None = None
+        self.orb_avg_volume: float = 0.0   # mean 1m volume over the ORB window
         self.in_position = False
         self.sides = {"LONG": _SideLedger(), "SHORT": _SideLedger()}
 
@@ -343,6 +344,7 @@ class Strategy:
                         self.settings.orb_max_range_pct * 100)
             return
         t.orb_high, t.orb_low = orb.high, orb.low
+        t.orb_avg_volume = orb.avg_volume
         t.state = "ARMED"
         logger.info("%s: ORB locked %.2f / %.2f (%.2f%% of price)",
                     t.symbol, orb.high, orb.low, pct * 100)
@@ -373,6 +375,12 @@ class Strategy:
         if side is None or not t.sides[side].allowed(self.settings.allow_reentry):
             return
 
+        reject = self._quality_reject(t, side, candle, close)
+        if reject is not None:
+            # logged so a filtered breakout is auditable (like a risk rejection)
+            logger.info("FILTERED %s %s @ %.2f — %s", side, t.symbol, close, reject)
+            return
+
         signal = self._build_signal(t, side, close)
         if signal is None:
             return
@@ -392,6 +400,35 @@ class Strategy:
             t.state = "IN_POSITION"
             t.sides[side].taken += 1
             self._persist_ledgers()
+
+    def _quality_reject(self, t: TrackedInstrument, side: str, candle,
+                        close: float) -> str | None:
+        """Signal-quality gates (SIGNAL-1). Returns a reason string if the
+        breakout fails an ENABLED filter, else None. Each gate is off when its
+        setting is 0.0, so default behavior is unchanged. A breakout must clear
+        every enabled gate."""
+        s = self.settings
+        orb_range = t.orb_high - t.orb_low
+        margin = (close - t.orb_high) if side == "LONG" else (t.orb_low - close)
+        if s.breakout_min_margin_pct > 0 and margin < s.breakout_min_margin_pct * close:
+            return (f"margin {margin / close * 100:.3f}% < "
+                    f"{s.breakout_min_margin_pct * 100:.3f}%")
+        if (s.breakout_min_range_frac > 0 and orb_range > 0
+                and margin < s.breakout_min_range_frac * orb_range):
+            return (f"margin {margin:.2f} < {s.breakout_min_range_frac:.2f}"
+                    f"×ORB_range {orb_range:.2f}")
+        if (s.breakout_volume_mult > 0 and t.orb_avg_volume > 0
+                and candle.volume < s.breakout_volume_mult * t.orb_avg_volume):
+            return (f"vol {candle.volume} < {s.breakout_volume_mult:.1f}"
+                    f"×ORB_avg {t.orb_avg_volume:.0f}")
+        if s.breakout_min_body_frac > 0:
+            rng = candle.high - candle.low
+            favor = (close - candle.low) if side == "LONG" else (candle.high - close)
+            body_frac = favor / rng if rng > 0 else 1.0
+            if body_frac < s.breakout_min_body_frac:
+                return (f"body {body_frac:.2f} < {s.breakout_min_body_frac:.2f} "
+                        f"(wick rejection)")
+        return None
 
     def _rsi_ok(self, t: TrackedInstrument, rsi: float | None, side: str) -> bool:
         if rsi is None:
