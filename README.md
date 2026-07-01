@@ -1,19 +1,74 @@
 # ORB-Trader
 
-A modular, crash-safe intraday trading system for NSE equities and index
-options (NFO): 15-minute Opening Range Breakout confirmed by session VWAP and
-Wilder RSI(14, 5m), synthetic bracket order management, hard daily risk
-limits, and a tick-replay harness. **Paper mode is the default**; live order
-placement requires both `LIVE_TRADING=true` in `.env` *and* the `--live` CLI
-flag.
+A modular, crash-safe intraday **Opening Range Breakout (ORB)** trading system for
+Indian NSE equities and index options, built against the Zerodha **Kite Connect**
+broker API.
 
-> Nothing in this repository is investment advice. The operator bears full
-> responsibility for live trading. Read the Compliance Notes below before
-> connecting real money.
+![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-194%20passing-brightgreen)
+![License](https://img.shields.io/badge/license-MIT-blue)
+![Status](https://img.shields.io/badge/status-prototype-orange)
+
+> **⚠️ Paper-trading prototype — never traded with real capital.** All sessions
+> run against a simulated fill engine (`PaperBroker`) over Zerodha's read-only
+> live tick feed or recorded/synthetic ticks. There are **no profit claims** and
+> no live-money track record. The live-order path is fully implemented and
+> guarded behind two independent switches, but has not been run against a funded
+> account. Nothing here is investment advice.
 
 ---
 
+## Problem
+
+Intraday breakout strategies are simple to describe but unforgiving to automate:
+a dropped broker callback, a partially-filled stop-loss, or a websocket that goes
+silently dead can turn a small planned loss into an unmanaged position. ORB-Trader
+is an exercise in building the **correctness and reliability machinery** such a bot
+actually needs — atomic state, crash reconciliation, software-managed brackets, and
+hard risk limits — with the trading logic itself kept deliberately transparent.
+
+## Key features
+
+- **ORB strategy** — locks the 15-minute opening range `[09:15, 09:30)`, then enters
+  on candle *closes* that break it, confirmed by **session VWAP** and a native
+  **Wilder RSI(14)** on 5-minute bars. Entry evaluation is strictly anti-lookahead.
+- **Synthetic bracket orders with software OCO** — the hard stop-loss rests at the
+  broker; the target is software-managed and **cancels the SL first**, so a fast
+  market can never fill both sides.
+- **Crash safety** — every trade transition is persisted atomically (`temp → fsync →
+  rename`); on restart the engine replays the broker order book through idempotent
+  handlers, re-places missing stops, and flattens tagged orphans. A 5-second polling
+  sweep backstops dropped broker postbacks.
+- **Hard risk gate** — position sizing (equity + delta-based options), per-day trade
+  and concurrency caps, a 14:45 entry cutoff, and a **−3% daily kill-switch** with a
+  date-scoped lockout that refuses same-day restarts.
+- **Index-options translation** — signals/levels are computed on the current-month
+  index *future* (spot has no volume → no VWAP); execution routes to the nearest-expiry
+  ATM option, protected by a resting premium catastrophe stop.
+- **Broker isolation** — nothing outside `brokers/` imports `kiteconnect`, enforced by
+  a test. Adding another broker (Upstox / Angel One) is one new adapter file.
+- **Backtest / replay harness** — deterministic tick-replay runner plus a live-tick
+  recorder for offline, credential-free A/B testing of the strategy.
+
+## Tech stack
+
+| | |
+|---|---|
+| **Language** | Python 3.13 |
+| **Broker API** | Zerodha Kite Connect — REST + `KiteTicker` WebSocket (`kiteconnect` 5.2) |
+| **Data** | `pandas`; **RSI & session VWAP implemented natively** (validated against hand-computed fixtures) |
+| **Concurrency** | Single-threaded engine event loop over a `queue.Queue`; websocket runs on Twisted's reactor thread, all cross-thread work marshalled via `reactor.callFromThread` |
+| **Persistence** | Atomic JSON state files + append-only CSV trade journal + rotating logs |
+| **Testing** | `pytest`, `pytest-mock`, `freezegun` — 194 tests |
+| **Tooling** | pip + `venv`, pinned `requirements.txt` |
+
+> `pandas-ta` is deliberately **not** used: its published build needs `numpy<2` (no
+> wheels for Python 3.13) and its EWM-form RSI doesn't reproduce a classic SMA-seeded
+> Wilder RSI in the seed region. Indicators are small pure functions instead.
+
 ## Architecture
+
+A strictly layered pipeline behind a single broker-adapter boundary:
 
 ```
                  ┌────────────────────────────────────────────────┐
@@ -41,201 +96,141 @@ flag.
 
 Design guarantees (each enforced structurally and/or by tests):
 
-- **Broker swap**: nothing outside `brokers/` imports `kiteconnect`
-  (`tests/test_architecture.py`). Strategy/risk/order code sees only
-  `brokers.base.BaseBroker`. Adding Upstox/Angel One = one new adapter file
-  + one config value.
-- **Risk gate**: `OrderManager` requires a `RiskManager` instance at
-  construction; every order derives from `risk.approve()`.
-- **No exchange OCO**: the hard SL always rests at the broker; the target is
-  software-managed (cancel SL **first**, then exit) so a fast market can
-  never fill both sides (`order_manager.py` docstring).
-- **Index options**: signals/levels/trailing live on current-month **futures**
-  (index spot has no volume → no VWAP); execution is the nearest-expiry ATM
-  option, protected by a resting premium catastrophe stop (40% default).
-- **Crash safety**: every trade transition persists atomically to `state/`
-  (temp file + fsync + rename — a death mid-write can't destroy the file);
-  startup reconciles broker orders/positions by tag, re-places missing SLs,
-  and flattens tagged orphans loudly. A corrupt state file degrades to the
-  broker order-book reconciliation pass, never a crash. The strategy's per-side daily limits persist
-  too (date-scoped ledger, atomic writes), and reconciliation marks adopted
-  sides taken — a mid-day restart can never grant an extra same-side entry.
-- **All datetimes are aware IST**; naive datetimes raise immediately.
-- **Kill switch**: realized PnL ≤ −3% of the day's capital → cancel all,
-  square off, lockout file, exit. Same-day restarts refuse to trade.
+- **Broker swap** — nothing outside `brokers/` imports `kiteconnect`
+  (`tests/test_architecture.py`); strategy/risk/order code sees only
+  `brokers.base.BaseBroker`.
+- **Risk gate** — `OrderManager` requires a `RiskManager` at construction; every order
+  derives from `risk.approve()`.
+- **No exchange OCO** — the hard SL always rests at the broker; the target is
+  software-managed (cancel SL **first**, then exit).
+- **Crash safety** — atomic state writes; startup reconciles broker orders/positions by
+  tag and re-places missing SLs; a corrupt state file degrades to order-book
+  reconciliation rather than crashing. Per-side daily limits persist too, so a mid-day
+  restart can't grant an extra same-side entry.
+- **Time correctness** — all datetimes are timezone-aware IST; naive datetimes raise
+  immediately.
 
-## Repository map
+### Repository map
 
 | Path | Purpose |
 |---|---|
 | `config.py` | env loading, frozen `Settings`, IST market timings + gates, `MarketCalendar` |
-| `broker.py` | `get_broker(settings)` factory/facade |
+| `broker.py` | `get_broker(settings)` factory / facade |
 | `brokers/base.py` | `Tick/Order/Position/Fill/InstrumentMeta` + `BaseBroker` ABC (adapter contracts) |
 | `brokers/paper.py` | `PaperBroker` — simulated fills vs live/replayed ticks |
-| `brokers/zerodha.py` | Kite REST + ticker adapter, throttle, token helpers |
+| `brokers/zerodha.py` | Kite REST + ticker adapter, throttle, watchdog, token helpers |
 | `data_handler.py` | tick→1m/5m candles, session VWAP, opening range, `InstrumentStore` |
-| `strategy.py` | `WilderRSI`, `Signal`, ORB state machine |
+| `strategy.py` | `WilderRSI`, `Signal`, ORB state machine, options translation |
 | `risk_manager.py` | sizing, caps, kill switch, lockout |
 | `order_manager.py` | synthetic bracket lifecycle, trailing, square-off escalation, reconciliation |
-| `journal.py` | rotating logs + append-only trade journal CSV (`logs/trade_journal.csv`) |
-| `pidlock.py` | single-instance PID lockfile (`state/orb_trader.pid`) |
+| `journal.py` | rotating logs + append-only trade journal CSV |
+| `pidlock.py` | single-instance PID lockfile |
 | `main.py` | startup sequence, event loop, EOD |
-| `scripts/generate_token.py` | morning token helper (human in the loop) |
-| `scripts/fetch_instruments.py` | instrument master download/cache |
-| `scripts/replay.py` | scenario generators + replay runner |
-| `data/nse_holidays.csv` | **editable** holiday calendar — keep it current! |
+| `scripts/` | daily token helper, instrument download, tick recorder, replay runner, feed smoke test |
+| `data/nse_holidays.csv` | editable NSE holiday calendar |
 
-## Setup
+## Getting started
+
+**Prerequisites:** Python 3.13. A Zerodha Kite Connect subscription is only needed for
+live/paper sessions against the real feed — the offline replay path needs no credentials.
 
 ```bash
 python3.13 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env          # fill in KITE_API_KEY / KITE_API_SECRET
-pytest -q                     # 169 tests must be green
+cp .env.example .env          # then fill in KITE_API_KEY / KITE_API_SECRET
+pytest -q                     # 194 tests should pass
 ```
 
-## Morning Runbook (every trading day)
+`.env.example` documents every configurable knob (risk limits, watchlist, indicator
+params, order-execution style). Only `KITE_API_KEY` / `KITE_API_SECRET` are required,
+and only for sessions that touch the broker.
 
-1. **Generate the day's token** (Kite tokens expire daily):
-   `python scripts/generate_token.py` — log in **in your browser**, paste the
-   `request_token` back. No 2FA automation exists, by design.
-2. **Refresh the instrument master**:
-   `python scripts/fetch_instruments.py`
-3. **Start in paper mode** (before 09:10 IST):
-   `python main.py --paper`
-4. **Monitor**: console + `logs/orb_trader.log`; the trade journal appends to
-   `logs/trade_journal.csv`. The bot stops entries at 14:45, squares off at
-   15:15 (escalating until flat, alerts from 15:18), writes the EOD report,
-   and exits by 15:20.
+## Usage
 
-> **Calendar upkeep**: NSE declares ad-hoc trading holidays mid-year (the
-> 2026-01-15 municipal-election entry was one) — re-check the official NSE
-> holiday page monthly and update `data/nse_holidays.csv`. The Sunday Muhurat
-> session (2026-11-08) is intentionally never traded by this bot; the weekend
-> gate excludes it structurally.
-
-Offline dry-run without any credentials:
+**Offline dry-run — no credentials required** (the fastest way to see it work):
 
 ```bash
-python scripts/replay.py generate normal /tmp/normal.jsonl
-python scripts/replay.py run /tmp/normal.jsonl
+python scripts/replay.py generate normal /tmp/normal.jsonl   # synthesize a session
+python scripts/replay.py run /tmp/normal.jsonl               # replay through the real pipeline
 ```
 
-## Troubleshooting
+**Live-feed paper session** (simulated fills over the real read-only tick feed):
 
-- **Exit codes**: `0` clean EOD · `1` crash/safe-state · `2` kill-switch ·
-  `3` refused to start (lockout/holiday/config) · `4` another session already
-  holds the instance lock.
-- **Exit code 4** (`another ORB-Trader session (pid N) holds
-  state/orb_trader.pid`): exactly one live/paper session may run against
-  `state/` at a time. Check the owning process (`ps -p N`) and stop it, or —
-  only if pid N is not an ORB-Trader session — delete `state/orb_trader.pid`
-  by hand. A lockfile left behind by a **crash** needs no action: the next
-  start detects the dead owner and reclaims it, logging a `stale lockfile …
-  reclaiming` warning. Replay runs (`--replay` / `scripts/replay.py`) are
-  state-isolated by design and run fine alongside a live session.
-- **Mid-day restart**: reconciliation re-adopts live trades from `state/`, and
-  the strategy's per-side daily limits reload from
-  `state/strategy_ledger_YYYYMMDD.json` — an instrument that already traded a
-  side today stays blocked on that side. The ledger applies only to its own
-  trading date; the next day starts clean automatically.
+```bash
+python scripts/generate_token.py     # daily Kite token (browser login, by design)
+python scripts/fetch_instruments.py  # refresh the instrument master
+python main.py --paper               # start before 09:10 IST
+```
 
-## Go-Live Checklist
+The bot stops new entries at 14:45, squares off at 15:15 (escalating until flat), writes
+the EOD report, and exits by 15:20. Monitor the console, `logs/orb_trader.log`, and the
+trade journal at `logs/trade_journal.csv`.
 
-- [ ] ≥ 10 clean paper sessions: flat every EOD, no CRITICAL log lines, no
-      reconcile mismatches, journal PnL matches expectations.
-- [ ] Holiday calendar (`data/nse_holidays.csv`) verified against the
-      official NSE list.
-- [ ] Compliance notes below reviewed; broker requirements confirmed.
-- [ ] `CAPITAL_OVERRIDE` set to a deliberately **minimal** amount first.
-- [ ] `MAX_TRADES_PER_DAY` / `MAX_CONCURRENT_POSITIONS` at conservative values.
-- [ ] Set `LIVE_TRADING=true` in `.env` **and** run `python main.py --live`
-      (both are required; either alone refuses).
-- [ ] First live sessions supervised end-to-end by a human.
+**Live-money placement** requires **both** `LIVE_TRADING=true` in `.env` **and** the
+`--live` flag (`python main.py --live`) — either alone refuses. *(Not exercised against a
+funded account in this project; see the notice at the top.)*
 
-## Assumptions & Approximations
+**Exit codes:** `0` clean EOD · `1` crash/safe-state · `2` kill-switch tripped ·
+`3` refused to start (lockout / holiday / config) · `4` another session holds the instance lock.
 
-Conservative decisions taken where the spec allowed judgment — all encoded in
-code comments at the point of use:
+## Testing
 
-1. **pandas-ta dropped, indicators native.** The published `pandas-ta` needs
-   `numpy<2`, which has no wheels for Python 3.13 (a hard conflict in this
-   environment), and its EWM-form RSI doesn't reproduce a classic SMA-seeded
-   Wilder RSI in the seed region. `WilderRSI` (strategy.py) and `SessionVWAP`
-   (data_handler.py) are small pure functions validated against hand-computed
-   fixtures (`tests/test_indicators.py`; the seed value reproduces the
-   published 70.53 of the classic StockCharts series).
-2. **Option sizing via delta approximation**: premium-loss-at-stop ≈
-   `underlying_SL_distance × DELTA_EST` (default 0.5 for ATM). It ignores
-   gamma/theta/vega — acceptable for sizing, not for valuation. The premium
-   catastrophe stop (default 40%) bounds the real worst case.
-3. **Paper fill model**: next-tick fills with adverse slippage of
-   `PAPER_SLIPPAGE_TICKS`; stop-limits can gap unfilled (handled by
-   square-off escalation); fills are all-or-none. Partial-fill handling is
-   unit-tested against a scriptable mock instead.
-4. **Zero-tick minutes synthesize candles** (OHLC = previous close, volume 0)
-   so RSI stays continuous and clock-based logic fires for illiquid symbols.
-5. **Replay scenarios are equities-only.** A synthetic option-premium stream
-   would test the simulator, not the bot; the options path (ATM resolution,
-   premium sizing, catastrophe stop, underlying-driven exits) is fully
-   unit-tested with mocks.
-6. **Capital snapshot** = `CAPITAL_OVERRIDE` or broker equity cash at
-   startup, fixed for the day. Margin estimated as `qty × price ×
-   MARGIN_RATE` (default 0.20 ≈ 5× MIS leverage) with `MARGIN_HEADROOM`
-   (0.9); the broker's order-margin endpoint is not called per-order.
-7. **Costs**: a flat `COST_PER_TRADE_EST` (default ₹60/round-trip) is debited
-   per closed trade into the kill-switch ledger — deliberately pessimistic.
-8. **Entry evaluation instant** is the candle's close time; a candle closing
-   exactly at 14:45:00 is already past the entry cutoff. Entries therefore
-   run on candle closes in [09:31:00, 14:44:59].
-9. **Trade journal lives at `logs/trade_journal.csv`** (gitignored with the
-   rest of `logs/`); R-multiples use the per-unit planned risk (delta-scaled
-   for options).
-10. **VWAP and RSI after a midday restart** rebuild from live data only
-    (VWAP from restart, RSI re-seeded from history if the paid historical
-    API is available, else suppressed) — a documented degradation. The
-    per-side daily trade limits, by contrast, persist in `state/` and
-    survive restarts intact.
-11. **`exit_time`/`entry_time` in paper mode** use the simulator's order
-    placement tick timestamp (fills land on the following tick).
-12. **Holiday calendar ships with the verified official NSE 2026 list**
-    (operator-checked against the published calendar). NSE adds ad-hoc
-    holidays mid-year — re-check monthly (see the runbook note); the bot
-    warns when the file holds no future dates.
+```bash
+pytest -q     # → 194 passed
+```
 
-## Compliance Notes
+Coverage spans: indicators (hand-computed Wilder RSI / VWAP fixtures — the RSI seed
+reproduces the published StockCharts 70.53), candle construction, position sizing, the
+kill-switch lifecycle, strategy rules (anti-lookahead proven against the *real* data
+pipeline, not mocks), full order lifecycle (OCO ordering, trailing monotonicity, partial
+fills, square-off escalation, reconciliation), the single-instance PID lock, per-side
+ledger persistence across restarts, atomic state writes with corrupt-file fallback,
+time-rule boundaries under `freezegun`, architecture isolation, and full-session replay
+integration scenarios.
 
-SEBI's retail algo-trading framework (phased in during 2025) imposes
-broker-level requirements on API trading — including static-IP whitelisting
-and registration of algos exceeding exchange-set order-rate thresholds.
-Verify Zerodha's current Kite Connect terms and whether this bot's order rate
-requires registration **before** going live. Kite Connect is a paid
-subscription with daily-expiring tokens; the historical-candle API may be a
-separate add-on. Leftover MIS positions are force-closed by the broker with a
-penalty fee — the bot's 15:15 square-off is deliberately earlier. Nothing in
-this system is investment advice; the operator bears full responsibility for
-live trading.
+Every fix in the two audit documents was written **reproduce-first** — a regression test
+that fails on the bug, then the fix — one commit per finding.
 
-## Known limitations
+### Engineering audits
 
-- Single broker adapter (Zerodha) implemented; the `BaseBroker` contracts are
-  the extension point for others.
-- One strategy, fixed timeframes; no portfolio-level netting beyond the
-  concurrency/margin caps.
-- Paper mode needs the live Kite tick feed (read-only) for realistic
-  sessions; without credentials use `--replay`.
-- The synthetic replay clock advances on tick timestamps; wall-clock-only
-  gaps (e.g. feed dead while flat) are exercised in live mode only.
-- `KiteTicker` per-connection subscription cap (~3,000 tokens) is respected
-  by keeping the watchlist modest, not enforced programmatically.
+Two self-authored adversarial reviews live in the repo and document the hardest
+correctness work:
 
-## Test suite
+- **[`REVIEW.md`](REVIEW.md)** — an adversarial "money-path" review of the order/broker
+  layer (verified against the vendored `kiteconnect` source, not just its docs) that
+  found and fixed **6 Critical + 5 Major** defects, e.g. a partially-filled stop
+  reversing a position, a rejected stop-loss leaving a naked position, and a missing
+  `average_price` fabricating PnL that tripped the kill-switch.
+- **[`PREFLIGHT.md`](PREFLIGHT.md)** — a pre-go-live audit with a GO/NO-GO gate, a config
+  precedence analysis (which caught silent `.env`-vs-config drift), and post-trade
+  forensics of a paper session.
 
-`pytest -q` → **169 tests**: indicators (hand-computed Wilder RSI/VWAP),
-candle construction, position sizing, kill switch, strategy rules
-(anti-lookahead proven against the real pipeline), order lifecycle (OCO
-ordering, trailing monotonicity, partial fills, square-off escalation,
-reconciliation), the single-instance PID lockfile, per-side ledger
-persistence across restarts, atomic trade-state writes with corrupt-file
-fallback, time-rule boundaries under freezegun, architecture isolation,
-and two full-session replay integration scenarios.
+## Notes & limitations
+
+- **Paper-trading only — no real capital, ever.** Fills come from a simulator over the
+  live/replayed feed. There is no live P&L track record and no performance claim.
+- **One broker adapter** (Zerodha) and **one strategy** are implemented; `BaseBroker` is
+  the stated extension point for others.
+- **Option sizing uses a delta approximation** (`SL_distance × DELTA_EST`, default 0.5);
+  it ignores gamma/theta/vega — fine for sizing, not valuation. The premium catastrophe
+  stop bounds the worst case.
+- **Margin is estimated** as `qty × price × MARGIN_RATE`, not fetched per-order from the
+  broker's margin endpoint (documented assumption).
+- **Replay scenarios are equities-only**; the options execution path (ATM resolution,
+  premium sizing, catastrophe stop) is unit-tested with mocks but not run through the
+  replay harness.
+- **Compliance:** SEBI's retail algo-trading framework imposes broker-level requirements
+  (static-IP whitelisting, algo registration above order-rate thresholds). Anyone
+  intending to run this live must verify Zerodha's current terms first. See `README`
+  history and code comments for the full assumptions list.
+
+## About
+
+A solo learning project by **Anmol Agarwal**, built AI-assisted: the architecture,
+adversarial reviews, go/no-go decisions, and live paper-session operation were directed
+and reviewed by me. It exists to explore production-grade reliability engineering on a
+real-money code path — not as a product or a trading recommendation.
+
+## License
+
+[MIT](LICENSE) © 2026 Anmol Agarwal
