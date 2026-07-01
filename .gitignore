@@ -1,7 +1,15 @@
 # Secrets & credentials — never commit
 .env
+.env.*
+!.env.example
 *.token
 kite_token.json
+*.pem
+*.key
+id_rsa
+secrets.h
+*service-account*.json
+*credentials*.json
 
 # Runtime artifacts
 state/
